@@ -16,6 +16,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CHINA_NPM_REGISTRY } from './regions.js';
+import { classifyPeer } from './compatibility.js';
 /**
  * Decide the argv for a `dsh plugin <add|remove> …` call in the given profile.
  *
@@ -48,7 +49,12 @@ export const HOST_NAMESPACE_RE = /^@deepseek-ai\//;
  * deliberately absent: retrying those just doubles the wait for bad news.
  */
 export function isTransientPnpmFailure(output) {
-    return /ERR_PNPM_FETCH_5\d\d|ERR_PNPM_META_FETCH_FAIL|FetchError|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|socket hang up|network timeout/i.test(output);
+    // pnpm 11's undici reports connection failures through its own codes
+    // (`UND_ERR_CONNECT_TIMEOUT`, `UND_ERR_SOCKET`, …) instead of the older
+    // `ETIMEDOUT`/`ECONNRESET` pair. They are the same momentary shape and
+    // deserve the same #83 retry; without them a direct Release-asset download
+    // that times out is reported as a permanent failure (#1325).
+    return /ERR_PNPM_FETCH_5\d\d|ERR_PNPM_META_FETCH_FAIL|FetchError|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CLOSED|socket hang up|network timeout|fetch failed/i.test(output);
 }
 /**
  * China download route reset a package tarball mid-download (#926).
@@ -59,6 +65,9 @@ export function isTransientPnpmFailure(output) {
  * mention plus an unrelated `ECONNRESET` elsewhere (e.g. codeload) must not
  * push the user to switch Download region.
  */
+function isGithubReleaseAssetDownload(output) {
+    return /https:\/\/github\.com\/[^\s"'<>]+\/releases\/download\/[^\s"'<>]+/i.test(output);
+}
 function isChinaMirrorTarballReset(output) {
     const hostPath = CHINA_NPM_REGISTRY.replace(/^https?:\/\//i, '');
     const escaped = hostPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -119,6 +128,8 @@ function withDecodedPnpmDiagnostics(output) {
             const event = JSON.parse(trimmed);
             if (typeof event.message === 'string')
                 messages.push(event.message);
+            if (typeof event.diagnostic === 'string')
+                messages.push(event.diagnostic);
             if (typeof event.err === 'object' && event.err !== null) {
                 const message = event.err.message;
                 if (typeof message === 'string')
@@ -172,6 +183,61 @@ function integrityViolators(diagnostic) {
     for (const match of diagnostic.matchAll(listed))
         add(match[1]);
     return found;
+}
+const GIT_PROXY_ERROR_RE = /over proxy\s+\S+|Could(?:n't| not) resolve proxy|Received HTTP code \d+ from proxy after CONNECT|Proxy CONNECT aborted/i;
+const GIT_NETWORK_ERROR_RE = /Failed to connect to\b|Could(?:n't| not) connect to server|Could(?:n't| not) resolve host|Connection timed out|Operation timed out|Timed out|Connection was reset|Connection refused|Network is unreachable|Recv failure:|Empty reply from server|OpenSSL SSL_connect|gnutls_handshake|schannel:|SSL_ERROR_SYSCALL|SSL connection timeout|Failed receiving HTTP2 data|HTTP\/2 stream \d+ was not closed cleanly/i;
+const SAFE_HOST_PORT_RE = /^[A-Za-z0-9._:\[\]-]+$/;
+function sanitizeHostPort(raw) {
+    const trimmed = raw.trim();
+    if (trimmed === '')
+        return undefined;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+        try {
+            const host = new URL(trimmed).host;
+            return host !== '' && SAFE_HOST_PORT_RE.test(host) ? host : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    const withoutUserinfo = trimmed.includes('@') ? trimmed.slice(trimmed.lastIndexOf('@') + 1) : trimmed;
+    const hostPort = (withoutUserinfo.split('/')[0] ?? '').replace(/\.+$/, '');
+    return hostPort !== '' && SAFE_HOST_PORT_RE.test(hostPort) ? hostPort : undefined;
+}
+/**
+ * Parse a git HTTP(S) transport failure (`fatal: unable to access '<url>': …`),
+ * distinguishing proxy failures from direct network failures (#1090).
+ *
+ * Only hostnames/proxy addresses are extracted — never URL credentials or paths.
+ * HTTP status responses (403/404/500) and generic access lines without a
+ * transport error are deliberately left unclassified.
+ */
+function parseGitNetworkFailure(diagnostic) {
+    const match = /fatal:\s+unable to access\s+['"](https?:\/\/[^'"]+)['"]:\s*([^\r\n]+)/i.exec(diagnostic);
+    if (match === null)
+        return null;
+    const reason = match[2];
+    const viaProxy = GIT_PROXY_ERROR_RE.test(reason);
+    if (!viaProxy && !GIT_NETWORK_ERROR_RE.test(reason))
+        return null;
+    let host;
+    try {
+        const parsed = new URL(match[1]).hostname;
+        if (parsed !== '' && SAFE_HOST_PORT_RE.test(parsed))
+            host = parsed;
+    }
+    catch {
+        // Malformed URL; omit host rather than echoing raw text.
+    }
+    const rawProxy = viaProxy
+        ? /(?:over proxy|Could(?:n't| not) resolve proxy:)\s+([^\s,'";]+)/i.exec(reason)?.[1]
+        : undefined;
+    const proxy = rawProxy === undefined ? undefined : sanitizeHostPort(rawProxy);
+    return {
+        ...(host === undefined ? {} : { host }),
+        ...(proxy === undefined ? {} : { proxy }),
+        viaProxy,
+    };
 }
 /**
  * The pnpm that BUILT a profile's node_modules, from the record pnpm leaves
@@ -371,6 +437,52 @@ function storeRelinkAdvice(linked, wanted, profileDirectory) {
         zh: `持久的修法：把**记录里的那个** store 写进 profile 的 pnpm-workspace.yaml，顶层、驼峰、单引号（Windows 路径在双引号里会被当成转义，整份文件会读不了）：\n\n  ${paste}\n\n加完不用重装任何东西——包本来就在那个 store 里，直接重试即可（dsh 正在运行可能占用文件，必要时先退出 dsh）。${verifyZh}如果那个路径其实已经不存在了（盘换了、目录被删），写它只会把 profile 钉在一个空 store 上，那就只能改用 pnpm 现在解析出的这个（包要重新下载）。`,
         en: `durable fix: write the store from the RECORD into the profile's pnpm-workspace.yaml, top level, camelCase, single quotes (a Windows path in double quotes is read as escape sequences and the whole file fails to parse):\n\n  ${paste}\n\nNothing has to be reinstalled — the packages are already in that store, so just retry (stop dsh first if it holds the files open). ${verifyEn}If that path no longer exists (the drive changed, the directory was deleted), pinning it would tie the profile to an empty store — adopt the store pnpm now resolves instead (every package is downloaded again).`,
     };
+}
+/** The DSH version the host's own rejection line names, or null when it is absent. */
+function hostVersionInRejection(output) {
+    return /is incompatible with dsh ([0-9][0-9A-Za-z.+-]*)/.exec(output)?.[1] ?? null;
+}
+/**
+ * Which side of its declared range the host actually sits on (#1210).
+ *
+ * The host's line carries both facts this needs: the version it rejected
+ * against, and `requirements {...}` — the ranges it evaluated. Direction comes
+ * from {@link classifyPeer}, the same predicate the pre-flight uses, so the
+ * dialog and the pre-flight cannot disagree about which side is behind.
+ *
+ * null means "not provable from this text" — an unparseable range, no version,
+ * or declarations pointing opposite ways. Callers must then name no direction
+ * rather than assume the one the branch was originally written for.
+ */
+function rejectedSide(output) {
+    const host = hostVersionInRejection(output);
+    const raw = /requirements (\{[^}]*\})/.exec(output)?.[1] ?? '';
+    if (host === null || raw === '')
+        return null;
+    let declared;
+    try {
+        declared = JSON.parse(raw);
+    }
+    catch {
+        return null;
+    }
+    if (declared === null || typeof declared !== 'object' || Array.isArray(declared))
+        return null;
+    const sides = new Set();
+    for (const [key, value] of Object.entries(declared)) {
+        if (typeof value !== 'string' || value.trim() === '')
+            continue;
+        const verdict = classifyPeer('', key, value, host, false);
+        if (verdict.kind === 'risk') {
+            sides.add(verdict.risk.direction === 'belowMin' ? 'host-too-old' : 'plugin-too-old');
+        }
+        else if (verdict.kind === 'warning' && verdict.warning.reason === 'aboveMax') {
+            // A `^` / `~` ceiling the author never wrote still names the line the
+            // host has left behind; the host is above it either way.
+            sides.add('plugin-too-old');
+        }
+    }
+    return sides.size === 1 ? [...sides][0] ?? null : null;
 }
 export function classifyPnpmFailure(output, exitCode, context) {
     // #817: the host's silence watchdog (@deepseek-ai/dsh-plugin-manager,
@@ -691,10 +803,41 @@ export function classifyPnpmFailure(output, exitCode, context) {
     // market failure (#404's question, answered by the host).
     if (output.includes('dsh: installation rejected:') && /is incompatible with dsh \d/.test(output)) {
         const requirement = /requirements (\{[^}]*\})/.exec(output)?.[1] ?? '';
+        // #1210: which SIDE of the range the host sits on decides what the user can
+        // do about it, and both sides land in this one branch. The old text named
+        // one direction only ("needs a newer DSH"), so a release whose ceiling is
+        // BELOW the running host — @anionex/dsh-vision-toolkit capping at
+        // 0.2.2-rc.2 on a 0.2.2-rc.3 host — told the reader to upgrade a host that
+        // was already ahead, and pointed the report at the host instead of the
+        // plugin. Direction comes from the same predicate the pre-flight uses
+        // (`classifyPeer` → belowMin/aboveMax), not from a second one written here.
+        const exemption = '确实要装这一个，需要先在宿主的插件管理器（或 dsh 的 allow-version）里为这个具体版本授权，再重试';
+        const exemptionEn = 'to install this exact one anyway, grant the host\'s exact-version exemption for it first (plugin manager, or dsh\'s allow-version) and retry';
+        const declared = requirement === '' ? '' : `（它声明的需求：${requirement}）`;
+        const declaredEn = requirement === '' ? '' : ` (it declares ${requirement})`;
+        const side = rejectedSide(output);
+        if (side === 'plugin-too-old') {
+            const host = hostVersionInRejection(output) ?? '当前版本';
+            return {
+                code: 'host-incompatible-install',
+                recoverable: false,
+                message: `这个插件的兼容上界低于当前运行的 DSH ${host}，宿主在安装时自己拒绝了${declared}——是插件还没适配这个宿主版本，不是宿主落后。等插件发布覆盖 ${host} 的新版本，或改装一个仍覆盖它的旧版插件；${exemption} / this plugin's compatible ceiling is below the running DSH ${host}, and the HOST refused the install itself${declaredEn} — the plugin has not caught up with this host line, the host is not behind. Wait for a plugin release that covers ${host}, or install an older plugin version that still does; ${exemptionEn}`,
+            };
+        }
+        if (side === 'host-too-old') {
+            return {
+                code: 'host-incompatible-install',
+                recoverable: false,
+                message: `这个版本要求的 DSH 比当前运行的新，宿主在安装时自己拒绝了${declared}。换一个兼容的版本即可；${exemption} / this release needs a newer DSH than the one running, and the HOST refused the install itself${declaredEn} — not the market's check. Pick a compatible version; ${exemptionEn}`,
+            };
+        }
+        // Neither side is provable from the host's own text (an unparseable range,
+        // several declarations pointing opposite ways, or a rejection the two
+        // bounds do not explain). Keep the facts and name no direction.
         return {
             code: 'host-incompatible-install',
             recoverable: false,
-            message: `这个版本要求的 DSH 比当前运行的新，宿主在安装时自己拒绝了${requirement === '' ? '' : `（它声明的需求：${requirement}）`}。换一个兼容的版本即可；确实要装这一个，需要先在宿主的插件管理器（或 dsh 的 allow-version）里为这个具体版本授权，再重试 / this release needs a newer DSH than the one running, and the HOST refused the install itself${requirement === '' ? '' : ` (it declares ${requirement})`} — not the market's check. Pick a compatible version; to install this exact one anyway, grant the host's exact-version exemption for it first (plugin manager, or dsh's allow-version) and retry`,
+            message: `宿主在安装时以「与当前运行的 DSH 不兼容」为由拒绝了${declared}。换一个兼容的版本即可；${exemption} / the HOST refused the install as incompatible with the running DSH${declaredEn} — not the market's check. Pick a compatible version; ${exemptionEn}`,
         };
     }
     // #69: pnpm >= 10 blocks dependency build scripts by default. The install
@@ -758,6 +901,28 @@ export function classifyPnpmFailure(output, exitCode, context) {
             message: 'git 无法在无人值守的情况下完成 SSH 认证。如果你的 SSH key 设了密码，请用 ssh-agent（ssh-add），或自己设置 GIT_SSH_COMMAND 指向你的命令，市场不会覆盖它。 / git could not complete SSH authentication unattended. If your SSH key has a passphrase, use ssh-agent (ssh-add), or set GIT_SSH_COMMAND to your own command — the market leaves yours alone.',
         };
     }
+    // #1090: git exited 128 because the remote could not be reached over the
+    // configured proxy or network. Classify it directly so the update route does
+    // not bury the cause behind an unrelated rollback-unavailable warning, and
+    // keep `recoverable: false` so an unreachable local proxy is not blindly
+    // retried as a transient npm hiccup.
+    if (/fatal:\s+unable to access/i.test(output)) {
+        const gitNetwork = parseGitNetworkFailure(withDecodedPnpmDiagnostics(output));
+        if (gitNetwork !== null) {
+            const zhHost = gitNetwork.host === undefined ? '' : `（${gitNetwork.host}）`;
+            const enHost = gitNetwork.host === undefined ? '' : ` (${gitNetwork.host})`;
+            const message = gitNetwork.viaProxy
+                ? gitNetwork.proxy !== undefined
+                    ? `git 无法连接远程仓库${zhHost}：通过代理 ${gitNetwork.proxy} 连接失败，可能是本机代理未启动或地址不可用。请检查代理或网络设置后重试 / git could not reach the remote repository${enHost}: connecting through proxy ${gitNetwork.proxy} failed, likely because the local proxy is not running or is unreachable. Check your proxy or network settings and retry`
+                    : `git 无法连接远程仓库${zhHost}：通过代理连接失败，可能是代理未启动、拒绝连接或配置有误。请检查代理或网络设置后重试 / git could not reach the remote repository${enHost}: connecting through the proxy failed, likely because the proxy is not running, refused the connection, or is misconfigured. Check your proxy or network settings and retry`
+                : `git 无法连接远程仓库${zhHost}：网络连接失败或超时。请检查网络连接或代理设置后重试 / git could not reach the remote repository${enHost}: the network connection failed or timed out. Check your network or proxy settings and retry`;
+            return {
+                code: 'git-network-failed',
+                recoverable: false,
+                message,
+            };
+        }
+    }
     if (output.includes('ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED')) {
         return {
             code: 'git-prepare-not-allowed',
@@ -801,7 +966,26 @@ export function classifyPnpmFailure(output, exitCode, context) {
         // tell "this mirror has not synced that release" from a ghost entry — but
         // a `.tgz` file name is not something the user can look up in their
         // package.json, so the sentence names the package in the path above it.
-        const shown = pkg === undefined || !/\.tgz$/u.test(pkg) ? pkg : tarballOwner(output) ?? pkg;
+        const owner = pkg === undefined || !/\.tgz$/u.test(pkg) ? undefined : tarballOwner(output);
+        const shown = owner ?? pkg;
+        // A 404 for the DOWNLOAD of a version the registry's document lists is a
+        // mirror that has the release's metadata but not its file yet — the
+        // Tencent mirror, an hour after dshmarket 1.81.1 was published, refused
+        // the market's own update this way. A ghost entry 404s on the package
+        // document instead. "Delete that line from package.json" is the wrong
+        // advice here: for the market it would delete the market. Same code, so
+        // every recovery that keys on `fetch-404` still runs.
+        const tarballVersion = owner === undefined || pkg === undefined
+            ? undefined
+            : pkg.slice(owner.slice(owner.lastIndexOf('/') + 1).length + 1, -'.tgz'.length) || undefined;
+        if (owner !== undefined && tarballVersion !== undefined) {
+            return {
+                code: 'fetch-404',
+                recoverable: false,
+                pkg,
+                message: `当前下载线路暂时拿不到 ${owner} ${tarballVersion} 的安装包。常见原因是线路还没同步刚发布的版本，不是你这边的问题。请过一会儿再试；若下载区域是中国大陆，也可改成「全球」后再试 / this download route cannot serve the package file for ${owner} ${tarballVersion} yet. Usually the route has not synced a just-published release; nothing on your side is wrong. Try again in a while; if Download region is China mainland, you can also switch it to Global and retry`,
+            };
+        }
         const zh = shown === undefined ? '' : `（${shown}）`;
         const en = shown === undefined ? '' : ` (${shown})`;
         return {
@@ -1023,6 +1207,17 @@ export function classifyPnpmFailure(output, exitCode, context) {
                 code: 'transient-network',
                 recoverable: false,
                 message: '中国大陆下载线路在拉这个安装包时被断开了。再走同一条线路通常没用。打开设置，把「下载区域」改成「全球」，然后再装一次 / the China mainland download route was interrupted while fetching this package. Trying the same route again usually will not help. Open Settings, switch Download region to Global, and install again',
+            };
+        }
+        // #1325: a Release asset is handed to pnpm as the entry's own URL, so the
+        // download goes to github.com directly even when the region has proxies.
+        // A transient failure here is therefore not fixed by another attempt on
+        // the same route; say what the next step actually is.
+        if (isGithubReleaseAssetDownload(output)) {
+            return {
+                code: 'transient-network',
+                recoverable: false,
+                message: '下载这个插件的安装包时没能连上 github.com。这个包放在 GitHub Release 上，pnpm 会按条目里的原地址直连下载，市场的下载区域不参与这一步。请换一个能访问 GitHub 的网络，或稍后再试。 / could not reach github.com while downloading this plugin\'s package. The package lives on a GitHub Release, and pnpm downloads it from the entry\'s original address directly — the market\'s Download region does not cover this step. Use a network that can reach GitHub, or try again later.',
             };
         }
         return {

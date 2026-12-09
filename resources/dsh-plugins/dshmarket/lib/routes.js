@@ -7,25 +7,33 @@
  * Security: the install route executes a shell command, so it accepts only
  * same-origin POSTs and only sources present in the curated registry.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import { load as loadYaml } from 'js-yaml';
 import { packageFileFromRegistry } from './catalog-npm.js';
-import { forgetCatalog, loadRegistry, pluginCategories } from './registry.js';
+import { aiRecommend, aiSearch, FindPluginError, resultFor, setUserPluginsReader, setUsesMyPlugins, usesMyPlugins } from './find-plugin.js';
+import { CatalogLoadError, forgetCatalog, loadRegistry, pluginCategories } from './registry.js';
+import { catalogConfig, entryAllowed, MAX_USER_CATALOGS, parseCatalogInput, probeCatalog, setUserCatalogs, userCatalogId, } from './catalogs.js';
+import { clientPolicy, getPolicy, pinnedVersion } from './policy.js';
+import { setNpmrcProfileDir } from './npmrc.js';
+import { BundleError, extractBundle, isInsideOfflineRoot, MAX_BUNDLE_BYTES } from './offline.js';
 import { settingsNamespaceState } from './settings.js';
-import { buildEnvFromUnknown, cleanHotDir, hotMount, hotUnmount, listHotMounts, MAX_BLOCKED, MAX_BLOCKED_NAME, MAX_FAVORITES, MAX_NOTE, MAX_UPDATE_EXEMPT, mountClientOnlyDeps, purgeMarketState, readMarketState, writeMarketState, } from './hot.js';
+import { buildEnvFromUnknown, cleanHotDir, forgetInstalled, hotMount, hotMountFailure, hotUnmount, isLiveFiber, listHotMounts, listLiveHotMounts, resetHotState, MAX_BLOCKED, MAX_BLOCKED_NAME, MAX_FAVORITES, MAX_NOTE, MAX_UPDATE_EXEMPT, mountClientOnlyDeps, purgeMarketState, readMarketState, recordInstalled, recordUpdated, writeMarketState, } from './hot.js';
 import { createGroup, deleteGroup, removeFromGroups, renameGroup, setGroupMembers } from './groups.js';
 import { dshHostInfo, findDshInstallDir } from './dsh-install.js';
-import { catalogReleaseManifest, deriveHostCompatibility, DiscoveryManifestIndex, findCompatibleVersion } from './discovery-compatibility.js';
+import { catalogReleaseManifest, deriveHostCompatibility, DiscoveryManifestIndex, findCompatibleVersion, githubCompatibilityRevision } from './discovery-compatibility.js';
 import { configurePersistentLog, exportLogs, logEvent, readPersistentLog } from './log.js';
 import { marketFetch } from './net.js';
 import { catalogReleaseSourceOf, publishedReleaseUpdate } from './release-updates.js';
 import { diagnosePackageManifests } from './diagnostics.js';
-import { BOOT_ID, cancelActive, probePnpm, progress, provisionPnpm, runDshPlugin, setBuildEnvSource, TARGET_RE, } from './dsh-cli.js';
+import { BOOT_ID, acceptsManagedAddTarget, cancelActive, probePnpm, progress, provisionPnpm, runDshPlugin, setBuildEnvSource, } from './dsh-cli.js';
 import { packageOfEntryName } from './entry-identity.js';
 import { PendingRowJournal, repairOrphanedRows } from './pending-rows.js';
-import { addProfileBundle, bundleExpressionRowIds, bundleOptOutRowIds, bundlePatchInsertedIds, bundlesDroppedFromProfile, declareProfileDependency, dropFromManifest, dropReleaseAgeExcludes, generationManagedNames, hasLoadableEntry, holdsNativeAddon, INBOX_BUNDLES, isDshProfileName, profileDir, readDependencyOwners, readGitResolutionCommit, readInstalled, readInstalledManifest, readInstalledPackageName, readInstalledRepoEvidence, readInstalledVersion, readLockCommits, readProfileBundles, readProfileManifestSnapshot, removeProfileBundle, parsePatchRows, restoreProfileManifest, setAllowBuilds, shippedInsertedRowIds } from './profile.js';
+import { hasUnsettledPackageRun, loadHostProfileLock, PendingCheckoutLinks, withIdleProfile, } from './pending-checkout-links.js';
+import { addProfileBundle, bundleExpressionRowIds, bundleGroupGateRowIds, bundleOptOutRowIds, bundlePatchInsertedIds, bundlesDroppedFromProfile, declareProfileDependency, dropFromManifest, dropReleaseAgeExcludes, generationManagedNames, hasLoadableEntry, holdsNativeAddon, INBOX_BUNDLES, isDshProfileName, profileDir, readDependencyOwners, readGitResolutionCommit, readInstalled, readInstalledManifest, readInstalledPackageName, readInstalledRepoEvidence, readInstalledVersion, readLockCommits, readProfileBundles, readProfileManifestSnapshot, removeProfileBundle, parsePatchRows, restoreProfileManifest, restoreRemovedProfileBundle, setAllowBuilds, shippedInsertedRowIds } from './profile.js';
 import { assessProfile, classifyPeer, introducedDuplicateNames, introducedRisks } from './compatibility.js';
 import { runningAgentIds } from './agents.js';
 import { DrainCoordinator, DrainNoop, DrainRefusal } from './drain.js';
@@ -37,27 +45,75 @@ import { applyPreset, deletePreset, listPresets, previewPreset, savePreset } fro
 import { createProfileSnapshot, DEFAULT_MAX_SNAPSHOTS, deleteSnapshot, listSnapshots, restoreSnapshot } from './snapshot.js';
 import { readHostRecoveryView, restoreHostRecoveryBackup } from './host-recovery.js';
 import { trialValidate } from './trial.js';
-import { catalogRepoKey, findCatalogEntryForLocal, findInstalledAlias, gitCommitOfTarget, githubCommitOfTarget, githubTargetAtCommit, gitAllowBuildsKey, gitRefOfTarget, gitTargetAtCommit, gitUpdateTarget, hostedRepoKey, lookupRepoFromUrl, pinnedAllowBuildsKeys, installTargetFor, isGenerationLink, isLocalSpec, NPM_NAME_RE, parseSourceUrl, repoOfTarget, restoreBlockedByWorkspace, restoreTargetForLocal, sourceFallbackFor, workspaceProtocolDeps } from './sources.js';
-import { failureDetail, groupConflictsByOwner, installApplied, isHostPortCollision, isStaleUpdate, parseIgnoredBuildEntries, parseIgnoredBuilds, parsePrepareKey, parsePrepareNotAllowed, pnpmBlockedByOpenFiles, pnpmNeverStarted, pnpmRefusedYoungRelease, RELEASE_AGE_OVERRIDE, removeDanglingHostBridge, retargetCollections, updateApplied, validateAddedPlugins, withHoistRecovery } from './install.js';
+import { catalogRepoKey, findCatalogEntryForLocal, findInstalledAlias, gitCommitOfTarget, githubCommitOfTarget, githubShortcut, githubTargetAtCommit, gitAllowBuildsKey, gitRefOfTarget, gitTargetAtCommit, gitUpdateTarget, hostedRepoKey, lookupRepoFromUrl, pinnedAllowBuildsKeys, installTargetFor, isGenerationLink, isLocalSpec, NPM_NAME_RE, parseSourceUrl, repoOfTarget, restoreBlockedByWorkspace, restoreTargetForLocal, sourceFallbackFor, workspaceProtocolDeps } from './sources.js';
+import { checkoutSourceExists, detachCheckoutLink, failureDetail, groupConflictsByOwner, installApplied, isHostPortCollision, isStaleUpdate, keepCheckoutDetached, parseIgnoredBuildEntries, parseIgnoredBuilds, parsePrepareKey, parsePrepareNotAllowed, pnpmBlockedByOpenFiles, pnpmNeverStarted, pnpmRefusedYoungRelease, recordedCheckoutLink, RELEASE_AGE_OVERRIDE, removeDanglingHostBridge, removeLeftoverProfileLink, restoreCheckoutLink, retargetCollections, updateApplied, validateAddedPlugins, withHoistRecovery } from './install.js';
 import { classifyPnpmFailure } from './pnpm-compat.js';
 import { asChannel, CHANNELS, DIST_TAG, resolveChannel } from './channels.js';
-import { asRegion, githubProxyManaged, normalizeGithubProxy, REGIONS, routesFor, setActiveRegion, setCustomGithubProxy, } from './regions.js';
+import { asRegion, githubProxyByPolicy, githubProxyManaged, normalizeGithubProxy, REGIONS, routesFor, setActiveRegion, setCustomGithubProxy, } from './regions.js';
 import { resolveRegion } from './region-probe.js';
 import { acceleratedTarget, resolveHeadCommit } from './accelerate.js';
+import { mismatchedWorkspaceRoot } from './github-install-target.js';
 import { sourceWebUrl, updateNotesFor } from './changelog.js';
 import { exemptionsFor as legacyExemptionsFor, mergeExemptions as mergeLegacyExemptions, parseExactTarget as legacyParseTarget } from './legacy-compat.js';
-import { checkUpdates, isUpdatablePlugin, compareVersions, fetchNpmLatest, invalidateUpdates, readVersionMaturity, resolveDesktopMatureUpdate, resolveGitRemoteHead, isUpgrade, latestPublishedRecently, setUpdateRegistry, versionOnChannel } from './updates.js';
-import { isStableReleaseVersion } from './release-candidates.js';
+import { isCommitId } from './release-history.js';
+import { activeReleaseBlockers, headlineBlocker, releaseBlockedMessage } from './release-blockers.js';
+import { applyProfileBlockers, checkUpdates, isUpdatablePlugin, compareVersions, fetchNpmLatest, fetchRegistryLatest, invalidateUpdates, readVersionMaturity, resolveDesktopMatureUpdate, resolveGitRemoteHead, isUpgrade, latestPublishedRecently, setUpdateRegistry, versionOnChannel } from './updates.js';
+import { isExactReleaseVersion, isStableReleaseVersion } from './release-candidates.js';
+import { createUpdateNotificationMonitor } from './update-notifications.js';
+import { DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, isUpdateCheckIntervalHours } from './update-notification-settings.js';
 import { createThemeManager } from './themes.js';
-import { readJsonBody, refuseUnadmitted, sameOrigin, sendJson } from './http.js';
+import { DEFAULT_BODY_STALL_TIMEOUT_MS, LARGE_BODY_TOTAL_TIMEOUT_MS, RequestBodyTimeoutError, RequestBodyTooLargeError, readRawBody, refuseUnadmitted, sameOrigin, sendBodyTimeout, sendJson, } from './http.js';
 import { resolveDshHome } from './home-paths.js';
+import { asHmr, claimInstance, reloadSelf, selfReloadReply } from './self-reload.js';
+import { readTelemetryState, sendOpened, setTelemetryEnabled, startHeartbeat } from './telemetry.js';
+import { clearWebdavSecret, readWebdavSecret, webdavSecretFor, writeWebdavSecret } from './webdav-secret.js';
 import { detectedDebugger, detectedSupervisor, restartAllowed, scheduleRestart, servingPort, trustedRestartRequest, trustedDownloadRequest, trustedSelfUninstallRequest, selfUninstallReachableFrom, restartReachableFrom } from './restart.js';
 import { activationAfterReplace, brokenClientBundles, bundlePatchIsEmpty, checkClientBundle, defaultHostRuntimeFacts, findUnservedConfigNamespaces, hasHostHalf, hostPeerGate, isDeclaredLibraryDsh, newlyBrokenBundles, peerGateRemedy, verifyActivation } from './verify.js';
-import { carrierRowIds, composedRowName, disableRow, enableRow, findUserPatchPath, foreignRowIds, isProtectedModule, loaderEntryId, packagePatchFlags, rowFlagApplies, readUserPatchState, removeRowBlocks, rowIdsForPackage, userPatchPackageReferences, } from './patch.js';
+import { carrierRowIds, commitComponentSwitchPatch, composedRowName, disableRow, enableRow, findUserPatchPath, foreignRowIds, isProtectedModule, loaderEntryId, packagePatchFlags, rowFlagApplies, readComponentSwitchPatch, readUserPatchState, removeRowBlocks, rollbackComponentSwitchPatch, rowIdsForPackage, userPatchPackageReferences, writeComponentSwitchPatch, } from './patch.js';
 import { createProfileBackup, downloadWebdav, MAX_BACKUP_BYTES, mergeRestoreManifest, pinRunningDeps, restoreProfileBackup, unportableDeps, uploadWebdav, WebdavUrlError, } from './backup.js';
 import { createGist, fitsGistLimit, GistError, gistErrorCode, parseGistId, readGist, resolveGistTokenSource, updateGist, verifyGistToken, } from './gist.js';
 import { MAX_UPDATE_OPERATIONS_V1, UpdateOperationStoreV1, UPDATE_API_V1_SCHEMA } from './update-api-v1.js';
 import { declaredPredecessors, findCatalogRename, findGitToNpmMigration, findNpmTargetEntry, isRegistryRangeSpec, sameLoaderRows } from './source-migration.js';
+const DISCOVERY_RETRY_MS = 30_000;
+const CATALOG_PAGE_SIZE = 256;
+const CATALOG_SNAPSHOT_TTL_MS = 10 * 60_000;
+/** These revisions describe the server's catalog, independently of what its source includes. */
+const discoveryCatalogs = new WeakMap();
+function discoveryCatalog(registry) {
+    const previous = discoveryCatalogs.get(registry);
+    if (previous !== undefined)
+        return previous;
+    const revisions = new Map();
+    const plugins = registry.plugins.map((original) => {
+        // Where a bundle's package file sits on this machine is the server's business, not the page's.
+        const entry = original.offlineTarball === undefined ? original : (({ offlineTarball: _path, ...rest }) => rest)(original);
+        if ((entry.npm == null || entry.npm === '') && typeof entry.url === 'string' && parseSourceUrl(entry.url) !== null) {
+            const revision = githubCompatibilityRevision(entry);
+            revisions.set(entry.url, { entry, revision });
+            return { ...entry, compatibilityRevision: revision };
+        }
+        if (!Object.hasOwn(entry, 'compatibilityRevision'))
+            return entry;
+        const { compatibilityRevision: _sourceRevision, ...plugin } = entry;
+        return plugin;
+    });
+    const snapshot = { revisions, response: { ...registry, plugins } };
+    discoveryCatalogs.set(registry, snapshot);
+    return snapshot;
+}
+function discoveryHints(value, requested, validValue) {
+    if (value === undefined)
+        return new Map();
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const hints = new Map();
+    for (const [key, hint] of Object.entries(value)) {
+        if (!requested.has(key) || !validValue(hint))
+            return null;
+        hints.set(key, hint);
+    }
+    return hints;
+}
 /**
  * Recognize the documented GitHub Release-download target shape. This does
  * not authorize a new URL: install trust remains catalog-bound in sources.ts,
@@ -88,6 +144,27 @@ function isGitHubReleaseTarballSpec(spec) {
  * in frame the first reply always has to ask which one it was.
  */
 let cachedVersion = null;
+/**
+ * Forget the version read from disk. Called when the routes unload: a module
+ * the host did not replace (its file did not change) stays loaded across an
+ * in-process reload (src/self-reload.ts), and the instance that comes next
+ * must report the package.json that is on disk now, not the one it started
+ * beside.
+ */
+export function forgetMarketVersion() {
+    cachedVersion = null;
+}
+/**
+ * True only while this market is asking the host to swap in its own new build.
+ *
+ * The version a market reports must be the version of the CODE that is
+ * running. Any other reason this instance unloads (a settings change makes
+ * the host restart the entry) leaves the same code running, so the version
+ * read at first use stays true even though a newer package.json is on disk —
+ * forgetting it there would report the new version over the old code and
+ * hide exactly the mismatch the page needs to see.
+ */
+let swappingSelf = false;
 export function marketVersion() {
     if (cachedVersion !== null)
         return cachedVersion;
@@ -154,6 +231,33 @@ function githubUpdateTarget(spec) {
     return selectors.length === 0 ? repo : `${repo}#${selectors.join('&')}`;
 }
 /**
+ * What an update of `spec` re-resolves, before any region acceleration:
+ * `gitSpec` for a GitHub source in either spelling (the `github:` shortcut or
+ * a legacy proxied codeload URL), `genericGitTarget` for any other git remote
+ * (#525). Both are null for a source that is not git.
+ */
+function gitUpdateTargets(spec) {
+    const codeloadRepo = spec.startsWith('github:') ? null : repoOfTarget(spec);
+    const gitSpec = spec.startsWith('github:')
+        ? githubUpdateTarget(spec)
+        : codeloadRepo === null ? null : `github:${codeloadRepo}`;
+    return { gitSpec, genericGitTarget: gitSpec === null ? gitUpdateTarget(spec) : null };
+}
+/**
+ * Whether the update route may send this install's update as
+ * `pnpm update <name>` on a host that takes the market's options: a floating
+ * git source, whose update target is the specifier itself (#562). The
+ * one-shot release-age retry (#39) covers only `add` and `remove`, so that
+ * update fails on a young lockfile entry. "May": in an accelerated region (a
+ * bare `github:owner/repo`) and for a deferred run (any `github:` source) the
+ * route first pins the source to its head commit when it can resolve one, and
+ * the pinned target goes out as an `add`.
+ */
+function mayUpdateGitInPlace(spec) {
+    const { gitSpec, genericGitTarget } = gitUpdateTargets(spec);
+    return (genericGitTarget ?? gitSpec) === spec;
+}
+/**
  * Whether an installed package declares a client part (`dsh.client`). Its UI
  * is injected into the page, so toggling it needs a browser refresh to show
  * the change — the install flow prompts the same way via the hot banner.
@@ -208,6 +312,9 @@ function declaresBundle(profileDirectory, name) {
 const PROFILE_HMR_ENTRY = '@deepseek-ai/dsh-hmr';
 /** How long to wait for that replay before mounting: the same ceiling as #814. */
 const PROFILE_HMR_REPLAY_WAIT_MS = 8000;
+const ACTIVE_FIBER_STATE = 2;
+const CHECKOUT_REPAIR_WAIT_MS = 30_000;
+const CHECKOUT_REPAIR_INTERVAL_MS = 1_000;
 /**
  * The allowBuilds key pnpm itself printed when it refused a build, per package
  * name — from a prepare refusal that named one, or from an ignored-builds line
@@ -355,10 +462,11 @@ function pnpmFailureMessage(result, profileDirectory) {
  * Register the market's HTTP routes.
  * @param host - Acquired webServer + shell services.
  * @param config - Validated market configuration.
- * @returns Disposer removing every registered route.
+ * @returns Disposer removing every registered route and draining queued cache writes.
  */
 export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, hostActivation) {
     let disposed = false;
+    const catalogSnapshots = new Map();
     // An ordinary profile must resolve under DSH_HOME by the same rules as the
     // DSH CLI. A host-authoritative explicit directory (DSH Desktop) does not
     // derive a path from this display/profile name.
@@ -375,6 +483,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         throw new Error(message);
     }
     const activeProfileDir = profileDir(config.profile, config.profileDirectory);
+    // AI search and /find-plugin read these only after the user allowed it.
+    setUserPluginsReader(() => ({
+        installed: Object.keys(readInstalled(config.profile, activeProfileDir)),
+        favorites: readMarketState(activeProfileDir).favorites ?? [],
+    }));
     // #987: a remove that died between deleting the package and clearing the
     // rows its bundle patch declares leaves an insert naming a missing module —
     // and DSH's boot is all-or-nothing, so that row can keep the host from
@@ -442,6 +555,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
     // re-applies the same choice on every boot (ported from dsh-plugin-hub).
     const userPatchPath = findUserPatchPath(host, activeProfileDir);
     const commands = commandRuntime ?? { runPlugin: runDshPlugin, probePnpm, provisionPnpm, cancelActive };
+    const checkoutLinks = new PendingCheckoutLinks(activeProfileDir);
     const drainCalls = new WeakMap();
     const drainCallOf = (request) => drainCalls.get(request);
     const drainPhaseOf = (request) => {
@@ -502,7 +616,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * broken profile.
      */
     const marketFlags = commands.acceptsMarketPnpmFlags !== false;
-    const supportsExactRollbackTarget = (target) => commands.supportsExactRollbackTarget?.(target) ?? TARGET_RE.test(target);
+    const supportsExactRollbackTarget = (target) => commands.supportsExactRollbackTarget?.(target) ?? acceptsManagedAddTarget(target);
     // Point every plugin build/install spawn at the configured build
     // environment (#336). Read LIVE from `config.buildEnv` because the settings
     // wiring mutates that object when the operator edits the section at runtime;
@@ -521,21 +635,25 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
     // group, install and uninstall mutates this shared state and persists it.
     const marketState = readMarketState(activeProfileDir);
     setCustomGithubProxy(marketState.githubProxy ?? null);
+    setUserCatalogs(marketState.userCatalogs ?? []);
+    // The profile's own .npmrc is the first place a private registry is named.
+    setNpmrcProfileDir(activeProfileDir);
     const disabled = marketState.disabled;
     /**
      * The saved answer to "which doors into the market are open" (#1015).
      *
      * The HOST decides which doors exist; this only combines the user's
      * preferences, because a request handler cannot see the browser's slots.
-     * `sidebarEntry` defaults off while the two page tabs default on, so
-     * "every door closed" is expressible — and has to be refused before it
-     * reaches disk. A market with no entry can only be recovered by editing
+     * The Plugins page tab and the sidebar row default on; the settings page
+     * entry defaults off (it is the old door, kept for hosts without the other
+     * two — the browser shows it there anyway). "Every door closed" is still
+     * expressible, and has to be refused before it reaches disk. A market with no entry can only be recovered by editing
      * state.json or removing the package, which the card must never cause.
      */
     const entryDoors = (state = marketState) => ({
-        settingsSection: state.settingsSection !== false,
+        settingsSection: state.settingsSection === true,
         pluginsTab: state.pluginsTab !== false,
-        sidebarEntry: state.sidebarEntry === true,
+        sidebarEntry: state.sidebarEntry !== false,
     });
     const closesEveryDoor = (doors) => !doors.settingsSection && !doors.pluginsTab && !doors.sidebarEntry;
     /**
@@ -648,7 +766,15 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // Same list as blocked: a name written here must survive the next
         // writer that saves `marketState` whole (#435, #728).
         marketState.updateExempt = fresh.updateExempt;
+        marketState.backgroundUpdateChecks = fresh.backgroundUpdateChecks;
+        marketState.backgroundUpdateIntervalHours = fresh.backgroundUpdateIntervalHours;
+        // Snapshot restore replaces the persisted choices, so its live scheduler
+        // must follow too. An older snapshot has neither choice: off, six hours.
+        updateNotifications.setEnabled(fresh.backgroundUpdateChecks === true);
+        updateNotifications.setIntervalHours(fresh.backgroundUpdateIntervalHours ?? DEFAULT_UPDATE_CHECK_INTERVAL_HOURS);
         marketState.githubProxy = fresh.githubProxy;
+        marketState.userCatalogs = fresh.userCatalogs;
+        setUserCatalogs(fresh.userCatalogs ?? []);
         // A restore or an external writer can change these two too; a stale copy
         // here would put the old answer back on the next whole-state save (#435).
         marketState.settingsSection = fresh.settingsSection;
@@ -692,7 +818,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      *   dropped from the market's disable list.
      */
     function followOutsideEnable(name) {
-        const patch = readUserPatchState(userPatchPath);
+        const patch = readUserPatchState(userPatchPath, rowId => composedRowName(host, rowId));
         const flags = packagePatchFlags(host, activeProfileDir, [name], patch);
         if (!flags.forced.includes(name) || flags.disabled.includes(name))
             return false;
@@ -754,23 +880,61 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         if (await themes.setEntryDisabled(name, true))
             logEvent('info', 'boot', `plugin kept off: ${name}`);
     }
+    /**
+     * The boot pass: shim-mount client-only packages, then put the persisted
+     * disable list back down.
+     *
+     * It is started from the `ctx.inject(['webServer','loader'], …)` callback,
+     * so it runs on that callback's context — and it keeps running after the
+     * callback returns. The host re-provisions services while it boots, and
+     * cordis refreshes EVERY fiber that injects a re-provided name: that
+     * disposes this context and re-runs `apply` on a fresh one, while the work
+     * started here is still going against the disposed copy. Reading
+     * `host.loader` there throws `cannot get required service "loader" in
+     * inactive context` — including from `includePrefix`, whose only job is to
+     * strip a row-id prefix (#1277).
+     *
+     * Nothing awaits this pass, so the throw left as a rejection nobody
+     * handled, and the host turned that into `fatal load failure`: on a profile
+     * whose disable list was non-empty the app came up empty — no sessions, no
+     * workspace, "settings could not be read, saving paused" — while the
+     * profile on disk was untouched. The list is what decides whether the pass
+     * runs at all, which is why an empty one never showed this.
+     *
+     * Catching here is not bookkeeping. The instance that replaced this one
+     * reads the same state and replays the same list, so the stale pass has
+     * nothing left to do — and if nothing replaced it, the next boot replays.
+     * Whatever else a replay can throw, one package's boot work must never be
+     * able to take the host down with it.
+     */
+    async function replayBootDisables() {
+        // Named in the log line, so a reader knows which step stopped rather than
+        // being told "boot failed" and nothing else.
+        let stage = 'mounting client-only shims';
+        try {
+            const mounted = await mountClientOnlyDeps(host, activeProfileDir);
+            if (mounted.length > 0)
+                logEvent('info', 'boot', `client-only shims mounted: ${mounted.join(', ')}`);
+            // Replay the persisted disable list: bundle-layer plugins the user
+            // switched away from get live-disabled again (bundle trees are
+            // in-memory, so the disable never persists on its own). Client-only
+            // shims for disabled plugins were already skipped by mountClientOnlyDeps.
+            for (const name of [...disabled]) {
+                stage = `replaying ${name}`;
+                if (followOutsideEnable(name))
+                    continue;
+                noteHomeLayerConflict(name);
+                await replayDisabledPackage(name);
+            }
+        }
+        catch (error) {
+            logEvent('warn', 'boot', `boot replay stopped while ${stage}: ${error instanceof Error ? error.message : String(error)}. The disable list on disk is unchanged, so the next boot applies it again — and so does the market instance that replaces this one when the host rebuilt it mid-boot; a package this pass had not reached yet stays on until then (#1277)`);
+        }
+    }
     // Client-only packages (dsh.client without dsh.bundle) are invisible to the
     // bundle layer in every boot; the market shim-mounts them so their client
     // bundles are actually served.
-    void mountClientOnlyDeps(host, activeProfileDir).then(async (mounted) => {
-        if (mounted.length > 0)
-            logEvent('info', 'boot', `client-only shims mounted: ${mounted.join(', ')}`);
-        // Replay the persisted disable list: bundle-layer plugins the user
-        // switched away from get live-disabled again (bundle trees are
-        // in-memory, so the disable never persists on its own). Client-only
-        // shims for disabled plugins were already skipped by mountClientOnlyDeps.
-        for (const name of [...disabled]) {
-            if (followOutsideEnable(name))
-                continue;
-            noteHomeLayerConflict(name);
-            await replayDisabledPackage(name);
-        }
-    });
+    void replayBootDisables();
     // Self-healing guard: dsh's own patch overlay can re-update entries during
     // activation and wipe the runtime disabled flag — whenever a fiber comes
     // up for a plugin the user switched off, put it back down.
@@ -798,6 +962,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
     /** Routes currently running a drain probe; `/status.busy` covers them. */
     let preflightActive = 0;
     let mutationBusy = false;
+    let checkoutRepairTimer;
+    let checkoutRepairRound;
+    let checkoutRecovery;
+    let checkoutHostLock;
+    let checkoutHostLockUnavailableLogged = false;
     /** The shared mutation chain: every mutating operation appends to it. */
     let mutationChain = Promise.resolve();
     /**
@@ -953,7 +1122,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * user asked for OFF, and a failed unmount leaves the plugin live only for
      * this session. There the durable disable is the contract, not an error.
      */
-    async function setPluginEnabled(name, enabled) {
+    async function setPluginEnabled(name, enabled, keepOff, hostReplays = false) {
         const dir = activeProfileDir;
         const wasDisabled = disabled.has(name);
         if (enabled)
@@ -963,8 +1132,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         let ok;
         let reason;
         if (enabled) {
-            if (listHotMounts().includes(name)) {
+            if (!hostReplays && listHotMounts().includes(name)) {
                 ok = true;
+                reason = hotMountFailure(name, dir) ?? undefined;
             }
             else if (carrierRowIds(dir, name).length > 0) {
                 // A carrier replaces something: its patch disables stock rows and its
@@ -979,7 +1149,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // doing it live, and the host can die trying.
                 ok = true;
             }
-            else if (await themes.setEntryDisabled(name, false)) {
+            else if (!hostReplays && await themes.setEntryDisabled(name, false, false, false, keepOff)) {
                 ok = true;
             }
             else {
@@ -996,15 +1166,22 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     ok = false;
                     reason = `${name} 新版要求宿主 ${gate.range},当前运行 ${gate.runtimeVersion},开了也不会生效;${remedy.zh} / ${name} needs host ${gate.range} but this host runs ${gate.runtimeVersion} — enabling it now would not take effect; ${remedy.en}`;
                 }
+                else if (hostReplays) {
+                    // The watcher may coalesce a fast off/on into the original
+                    // composition. Resume any entries it still owns and never
+                    // create a second tree to race its replay.
+                    await themes.setEntryDisabled(name, false, false, false, keepOff);
+                    ok = true;
+                }
                 else {
-                    const result = await hotMount(host, dir, name);
+                    const result = await hotMount(host, dir, name, keepOff);
                     // A package that can only come up on a start (config rows, a
                     // carrier's disables) was never tried, so there is no crash to
                     // refuse to persist (#575). Failing the enable here left the
                     // durable layers half-written: the stack entry re-added, the rows
                     // it owns still disabled, and both the stock UI and the plugin's
                     // replacement off at the next boot (#1010).
-                    ok = result.ok || result.deferred === true;
+                    ok = result.ok || result.deferred === true || result.retained === true;
                     reason = result.reason ?? undefined;
                     // Deliberately NOT clearing replacedWhileLive here (#685). This used
                     // to say "a mount that succeeded imported the module as it is on
@@ -1018,21 +1195,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
             }
         }
-        else if (carrierRowIds(dir, name).length > 0) {
-            // A carrier replaces something: its patch disables stock rows and its
-            // own rows stand in for them. Stopping its rows here, while the stock
-            // ones are still disabled, leaves a window with neither — the page
-            // throws and does not come back (#1010). The swap needs one
-            // composition, which only the layers below and a restart provide.
-            ok = true;
-        }
         else {
-            ok = await hotUnmount(name) || await themes.setEntryDisabled(name, true);
-            if (!ok) {
-                // Nothing was live (boot-skipped client shim, user-patch-managed
-                // entry, or already off): the persisted flag is the contract.
-                ok = true;
-            }
+            await disableLivePlugin(name, carrierRowIds(dir, name).length > 0);
+            // The persisted flag applies on the next composition even if the
+            // unmount did not finish in this process.
+            ok = true;
         }
         if (!ok && enabled) {
             // Put the in-memory view back before persisting: it is the same object
@@ -1045,6 +1212,103 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         writeMarketState(dir, { disabled, groups, groupOrder });
         return { ok, reason };
     }
+    async function disableLivePlugin(name, carrier) {
+        // The carrier and what it replaces must switch in one composition.
+        if (!carrier && !await hotUnmount(name))
+            await themes.setEntryDisabled(name, true);
+    }
+    /** Commit a multi-component OFF before touching the running plugin.
+     * Carriers leave the stack first so their foreign patch stops applying. */
+    async function disableComponentLayers(name, choices, stackToggle, result, keepLegacyPatch) {
+        const commit = () => {
+            let bundleBefore;
+            let patchChange;
+            let stage = 'bundle';
+            const removeFromStack = () => {
+                if (!stackToggle)
+                    return;
+                stage = 'bundle';
+                const before = readProfileManifestSnapshot(config.profile, activeProfileDir);
+                if (removeProfileBundle(activeProfileDir, name))
+                    bundleBefore = before;
+            };
+            try {
+                if (result.isCarrier)
+                    removeFromStack();
+                if (!keepLegacyPatch) {
+                    stage = 'patch';
+                    const { ok, reason, change } = commitComponentSwitchPatch(userPatchPath, name, choices, false);
+                    result.patchWrite = { ok, reason };
+                    if (!ok)
+                        throw new Error(reason ?? 'could not write the component settings');
+                    patchChange = change;
+                }
+                if (!result.isCarrier)
+                    removeFromStack();
+                stage = 'state';
+                writeMarketState(activeProfileDir, { disabled: new Set(disabled).add(name), groups, groupOrder });
+                disabled.add(name);
+            }
+            catch (error) {
+                const detail = error instanceof Error ? error.message : String(error);
+                logEvent('warn', 'toggle', name + ': component disable stopped during ' + stage + ' — ' + detail);
+                if (stage === 'bundle') {
+                    result.reason = '保存插件列表失败。请检查权限后重试 / Could not save the plugin list. Check permissions and retry.';
+                    result.bundleSwitch = { ok: false, reason: result.reason };
+                }
+                else if (stage === 'patch') {
+                    result.reason = result.patchWrite?.reason ?? '保存组件设置失败。请检查权限后重试 / Could not save component settings. Check permissions and retry.';
+                }
+                else {
+                    result.reason = '保存停用状态失败。请检查权限后重试 / Could not save the disabled state. Check permissions and retry.';
+                }
+                let restored = true;
+                if (bundleBefore !== undefined) {
+                    try {
+                        restored = restoreRemovedProfileBundle(activeProfileDir, name, bundleBefore);
+                    }
+                    catch (rollbackError) {
+                        restored = false;
+                        logEvent('warn', 'toggle', name + ': bundle rollback failed — ' + String(rollbackError));
+                    }
+                    if (!restored)
+                        result.bundleSwitch = { ok: false, reason: '插件列表没能恢复 / The plugin list could not be restored.' };
+                }
+                if (patchChange !== undefined) {
+                    const rollback = rollbackComponentSwitchPatch(userPatchPath, patchChange);
+                    if (!rollback.ok) {
+                        restored = false;
+                        result.patchWrite = rollback;
+                        logEvent('warn', 'toggle', name + ': component settings rollback failed — ' + rollback.reason);
+                    }
+                }
+                if (!restored) {
+                    result.reason = '停用失败，配置没能恢复。请到官方插件页检查设置 / Disable failed and settings could not be restored. Check the DSH Plugins page.';
+                    logEvent('error', 'toggle', name + ': partial disable, check the plugin settings');
+                }
+                result.ok = false;
+                result.unchanged = true;
+            }
+        };
+        // The official manager uses this lock for its own patch and manifest
+        // changes. Keep the synchronous disk commit and its rollback together.
+        try {
+            if (withIdleProfile(activeProfileDir, commit) === null) {
+                const reason = '插件正在操作中。等操作结束后重试 / A plugin operation is in progress. Try again when it finishes.';
+                return { ...result, ok: false, reason, unchanged: true };
+            }
+        }
+        catch (error) {
+            logEvent('warn', 'toggle', name + ': could not use the profile lock — ' + String(error));
+            const reason = '未能保存停用。检查插件设置后重试 / Could not save this disable. Check the plugin settings and retry.';
+            return { ...result, ok: false, reason, unchanged: true };
+        }
+        if (!result.ok)
+            return result;
+        await disableLivePlugin(name, result.isCarrier);
+        logEvent('info', 'toggle', name + ': off ok=true');
+        return result;
+    }
     /**
      * Write the two durable layers for one plugin switch, after the live switch
      * has run: `dsh.profile.bundles` and the user patch rows (#696).
@@ -1056,44 +1320,29 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * every time), and a group "off" wrote no patch row — the official page and
      * the market disagreed again, one control over (@snmtg1008, #696).
      *
-     * @param liveOk - whether the live switch succeeded; a failed ENABLE writes
+     * @param switchLive - perform the runtime switch; a failed ENABLE writes
      *   neither layer (#575).
      */
-    async function switchPluginLayers(name, enabled, liveOk, liveReason) {
-        let ok = liveOk;
-        let reason = liveReason;
-        // Durable patch-layer write (port of dsh-plugin-hub): the package's
-        // bundle rows get 'disabled: true|false' in the user patch layer,
-        // which DSH's HMR applies within ~1s AND the loader re-applies on
-        // every boot. Client-only packages have no bundle rows — the
-        // market's own state.json replay covers those.
-        const patchRows = rowIdsForPackage(host, activeProfileDir, name);
-        // Rows the package ships switched off are the bundle's own default, not
-        // the user's decision (#876). Turning a package ON must not force those
-        // opt-in rows open — `enableRow` answers a row with no `disabled` block
-        // by appending `disabled: false`, and the user layer sits on top, so the
-        // plugin's "stays off until selected" rows would come on silently as a
-        // side effect of a bug fix. Skipped only while something else is left to
-        // flip: a package whose rows are ALL opt-in rows still has to be
-        // switchable.
-        const optOutRows = new Set(bundleOptOutRowIds(join(activeProfileDir, 'node_modules', name)));
-        // Rows the bundle decides itself, by expression (`disabled: !!js …`),
-        // are a third shape next to opt-in rows: the market can neither read
-        // nor overrule the condition, so enabling the package must leave them
-        // exactly as the bundle ships them (#1043).
-        const expressionRows = new Set(bundleExpressionRowIds(join(activeProfileDir, 'node_modules', name)));
-        const decided = patchRows.filter(rowId => !optOutRows.has(rowId));
-        /** Rows that can carry a USER decision about this package — see above. */
-        const userRows = decided.length > 0 ? decided : patchRows;
-        // Disable-carrier (#224): a bundle whose patch DISABLES a plugin it
-        // does not own (dsh-postgres-backends disables session-persistence-jsonl).
-        // Disabling only its inserted rows leaves that foreign disable applying
-        // on every boot — the bundle stays in the stack — so drop it from
-        // dsh.profile.bundles entirely, which stops its whole patch at once
-        // (including any config side effects it carries). Enabling re-adds it.
-        // A bundle that merely reconfigures a neighbour (config without
-        // disabled) is NOT dropped: #147 requires disabling it to leave the
-        // neighbour live, and the e2e fixture-cross re-enable breaks otherwise.
+    async function switchPluginLayers(name, enabled, switchLive, replayDeadline = Infinity) {
+        const packageDir = join(activeProfileDir, 'node_modules', name);
+        const optOutRows = new Set(bundleOptOutRowIds(packageDir));
+        const expressionRows = new Set(bundleExpressionRowIds(packageDir));
+        const wasDisabled = disabled.has(name);
+        const componentRows = rowIdsForPackage(host, activeProfileDir, name);
+        const installed = componentRows.length > 1 ? readInstalled(config.profile, activeProfileDir) : {};
+        const componentNames = new Map();
+        for (const id of componentRows) {
+            const expected = composedRowName(host, id);
+            const owner = expected === null ? null : packageOfEntryName(expected) ?? expected;
+            // The id fallback for carried modules does not make a different
+            // package's live entry ours (#1089).
+            if (owner !== null && owner !== name && Object.hasOwn(installed, owner))
+                continue;
+            componentNames.set(id, expected);
+        }
+        const choices = componentNames.size > 1
+            ? readComponentSwitchPatch(userPatchPath, name, componentNames, new Set([...optOutRows, ...expressionRows]))
+            : null;
         const carrierRows = carrierRowIds(activeProfileDir, name);
         const foreignRows = foreignRowIds(activeProfileDir, name);
         const isCarrier = carrierRows.length > 0;
@@ -1112,12 +1361,100 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // fixture-cross e2e exist to prevent.
         const stackToggle = !INBOX_BUNDLES.has(name) && declaresBundle(activeProfileDir, name)
             && (isCarrier || foreignRows.length === 0);
+        const allOff = choices !== null && choices.ownOff.size === componentNames.size;
+        // Old market builds stored only a state flag and unmarked, standalone
+        // rows. Keep their ON path for that otherwise indistinguishable format.
+        // A literal `disabled: true` on a `group: true` row the bundle gates with
+        // an expression (as dsh-mnemon ships) is never the user's choice on the
+        // plugins page, which toggles the components under the group and reports
+        // the group's literal "saved but overridden". An older market wrote it when it switched the package off, so it
+        // is residue to clean, and sending the user to the page that cannot help is
+        // the dead end #1305 reported.
+        const userPatchDisables = allOff ? readUserPatchState(userPatchPath).disables : [];
+        const gateHeldShut = bundleGroupGateRowIds(packageDir).some(rowId => userPatchDisables.includes(rowId));
+        const userAllOff = allOff && !(wasDisabled && choices.legacyAllOff) && !gateHeldShut;
+        const initial = {
+            ok: true, reason: undefined, patchRows: componentRows,
+            patchWrite: null, carrierRows, isCarrier, bundleSwitch: { ok: true, reason: null },
+        };
+        if (userAllOff && enabled) {
+            return {
+                ...initial,
+                ok: false,
+                unchanged: true,
+                reason: '所有组件都已关闭。请到官方插件页开启插件，再选择所需组件 / All components are off. Enable the plugin and turn on the components you want on the DSH Plugins page.',
+            };
+        }
+        if (!enabled && componentNames.size > 1) {
+            // An OFF request against an already-off package must not label the
+            // user's own rows as an old market disable on a later ON.
+            if (allOff && (!stackToggle || !isCarrier || !readProfileBundles(activeProfileDir).includes(name))) {
+                return { ...initial, unchanged: true };
+            }
+            if (choices === null) {
+                const reason = '组件设置读不到。请检查设置后重试 / Could not read component settings. Check them and retry.';
+                return { ...initial, ok: false, reason, unchanged: true, patchWrite: { ok: false, reason } };
+            }
+            return disableComponentLayers(name, choices, stackToggle, initial, allOff && !userAllOff);
+        }
+        const componentPatch = choices !== null && (choices.suspended
+            || (!wasDisabled && choices.customized && choices.keepOff.size > 0 && choices.keepOff.size < componentNames.size))
+            ? choices : null;
+        const keepOff = enabled ? componentPatch?.keepOff : undefined;
+        const reBundle = enabled && !isCarrier && !readProfileBundles(activeProfileDir).includes(name);
+        // A watched profile would compose a newly re-added bundle after the
+        // market mount and run a second copy. Restore the user layer, then
+        // observe that host's own replay of the selected components.
+        const replayWaitMs = reBundle && stackToggle && componentPatch?.suspended === true && switchLive === undefined
+            ? config.hostReplayWaitMs ?? (liveNames().has(PROFILE_HMR_ENTRY) ? PROFILE_HMR_REPLAY_WAIT_MS : 0)
+            : 0;
+        // Capture module identity before switching the entry off.
+        const namedRows = new Map();
+        if (!enabled) {
+            for (const id of shippedInsertedRowIds(packageDir)) {
+                const moduleName = composedRowName(host, id);
+                if (moduleName === name || (isCarrier && moduleName !== null && packageOfEntryName(moduleName) === name)) {
+                    namedRows.set(id, moduleName);
+                }
+            }
+        }
+        const { ok: liveOk, reason: liveReason } = await (switchLive === undefined
+            ? setPluginEnabled(name, enabled, keepOff, replayWaitMs > 0)
+            : switchLive(keepOff));
+        let ok = liveOk;
+        let reason = liveReason;
+        // Durable patch-layer write (port of dsh-plugin-hub): the package's
+        // bundle rows get 'disabled: true|false' in the user patch layer,
+        // which DSH's HMR applies within ~1s AND the loader re-applies on
+        // every boot. Client-only packages have no bundle rows — the
+        // market's own state.json replay covers those.
+        const patchRows = rowIdsForPackage(host, activeProfileDir, name);
+        // Rows the package ships switched off are the bundle's own default, not
+        // the user's decision (#876). Turning a package ON must not force those
+        // opt-in rows open — `enableRow` answers a row with no `disabled` block
+        // by appending `disabled: false`, and the user layer sits on top, so the
+        // plugin's "stays off until selected" rows would come on silently as a
+        // side effect of a bug fix. Skipped only while something else is left to
+        // flip: a package whose rows are ALL opt-in rows still has to be
+        // switchable.
+        // Rows the bundle decides itself, by expression (`disabled: !!js …`),
+        // are a third shape next to opt-in rows: the market can neither read
+        // nor overrule the condition, so enabling the package must leave them
+        // exactly as the bundle ships them (#1043).
+        // Disable-carrier (#224): a bundle whose patch DISABLES a plugin it
+        // does not own (dsh-postgres-backends disables session-persistence-jsonl).
+        // Disabling only its inserted rows leaves that foreign disable applying
+        // on every boot — the bundle stays in the stack — so drop it from
+        // dsh.profile.bundles entirely, which stops its whole patch at once
+        // (including any config side effects it carries). Enabling re-adds it.
+        // A bundle that merely reconfigures a neighbour (config without
+        // disabled) is NOT dropped: #147 requires disabling it to leave the
+        // neighbour live, and the e2e fixture-cross re-enable breaks otherwise.
         // Enabling something the stack no longer carries (another manager
         // removed it, or this route did when it was last turned off) has to
         // put it back, or the rows flip, the switch reads on and nothing
         // composes it on the next boot. Unlike a carrier this does NOT force
         // a restart: the enable below still brings it up in this process.
-        const reBundle = enabled && !isCarrier && !readProfileBundles(activeProfileDir).includes(name);
         let stackChanged = false;
         let bundleSwitch = { ok: true, reason: null };
         // A failed enable leaves the stack as it was, like the row layer below
@@ -1164,7 +1501,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // The name the loader composed for a row, for the rows whose user-layer
         // entry carries one of its own: the host skips an entry whose `name` is
         // not this one, so its flag is not a decision about the row (#1113).
-        const expectedNameFor = (rowId) => composedRowName(host, rowId);
+        const expectedNameFor = (rowId) => namedRows.get(rowId) ?? composedRowName(host, rowId);
         /** A user-layer flag counts only when the row it names is this entry. */
         const rowIsOurs = (rowId) => prePatch !== null && rowFlagApplies(prePatch, rowId, expectedNameFor(rowId));
         if (patchRows.length > 0 && patchGate && prePatch !== null) {
@@ -1180,10 +1517,18 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             // a row the environment keeps off, which then held the package pending
             // at activation — except, again, to clean a block an earlier disable
             // left, which restores the expression's authority, never a forced on.
-            const targets = enabled
-                ? patchRows.filter(rowId => (!optOutRows.has(rowId) && !expressionRows.has(rowId)) || (rowIsOurs(rowId) && prePatch.disables.includes(rowId)))
-                : patchRows;
+            let targets = [];
             const flipped = [];
+            if (componentPatch !== null) {
+                const result = await writeComponentSwitchPatch(userPatchPath, name, componentPatch, enabled);
+                if (!result.ok)
+                    patchWrite = result;
+            }
+            else {
+                targets = enabled
+                    ? patchRows.filter(rowId => (!optOutRows.has(rowId) && !expressionRows.has(rowId)) || (rowIsOurs(rowId) && prePatch.disables.includes(rowId)))
+                    : patchRows;
+            }
             for (const rowId of targets) {
                 // #1110: an opt-in or expression row that the user's layer still holds
                 // closed can only be CLEANED here. `enableRow`'s force-enable appends
@@ -1192,11 +1537,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // on that #876/#1043 say must never be forced on.
                 const cleanOnly = optOutRows.has(rowId) || expressionRows.has(rowId);
                 const expectedName = expectedNameFor(rowId);
+                // DSH drops a simple id/disabled override when enabling would restore
+                // the bundle default. An exact module name keeps the user's enable
+                // in the shared patch layer for followOutsideEnable (#1196). A
+                // carrier's own subpath entries need that same evidence (#1242);
+                // its bundle row can also return through recovery, not user intent.
+                const recordModuleName = stackToggle && !cleanOnly && namedRows.has(rowId);
                 const result = enabled
-                    ? await enableRow(userPatchPath, rowId, { cleanOnly, expectedName })
-                    : await disableRow(userPatchPath, rowId, { expectedName });
+                    ? await enableRow(userPatchPath, rowId, { cleanOnly, expectedName, packageName: name })
+                    : await disableRow(userPatchPath, rowId, { expectedName, recordModuleName, packageName: name });
                 if (result.ok) {
-                    flipped.push(rowId);
+                    flipped.push({ rowId, removedMarketName: result.removedMarketName });
                     continue;
                 }
                 patchWrite = result;
@@ -1213,21 +1564,23 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // disable direction keeps what it got, because a row the patch
                 // layer refuses to flip does not make the plugin live again.
                 if (enabled) {
-                    for (const rowId of flipped) {
+                    for (const { rowId, removedMarketName } of flipped) {
                         // A row that was disabled gets its block back; a row that was
                         // not loses the block this enable added. Leaving a
                         // `disabled: false` behind would force-enable it in the
                         // user's own patch layer — the same disagreement this route
                         // exists to end, one row smaller.
-                        if (prePatch !== null && rowIsOurs(rowId) && prePatch.disables.includes(rowId)) {
-                            const back = await disableRow(userPatchPath, rowId, { expectedName: expectedNameFor(rowId) });
+                        if (removedMarketName !== undefined || (rowIsOurs(rowId) && prePatch.disables.includes(rowId))) {
+                            const expectedName = removedMarketName ?? expectedNameFor(rowId);
+                            const recordModuleName = removedMarketName !== undefined;
+                            const back = await disableRow(userPatchPath, rowId, { expectedName, recordModuleName, packageName: name });
                             if (!back.ok)
                                 logEvent('warn', 'toggle', `${name}: patch row ${rowId} could not be put back — ${back.reason}`);
                         }
                         else if (prePatch === null || !rowIsOurs(rowId) || !prePatch.forced.includes(rowId)) {
                             // A row already forced on before this call got nothing from
                             // the enable; that block is the user's to keep.
-                            const cleanedRow = removeRowBlocks(userPatchPath, [rowId]);
+                            const cleanedRow = removeRowBlocks(userPatchPath, [rowId], name);
                             if (!cleanedRow.ok)
                                 logEvent('warn', 'toggle', `patch row could not be cleared — ${cleanedRow.reason}`);
                         }
@@ -1242,6 +1595,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             logEvent('warn', 'toggle', `${name}: dsh.profile.bundles rollback failed — ${bundleSwitch.reason}`);
                         }
                     }
+                    if (wasDisabled)
+                        await setPluginEnabled(name, false);
                     // #575: a failed enable leaves the plugin as it was, and the
                     // reply has to say so — otherwise the switch shows a state the
                     // rollback just undid.
@@ -1250,8 +1605,41 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
             }
         }
+        let replayPending;
+        if (replayWaitMs > 0) {
+            if (!bundleSwitch.ok) {
+                if (wasDisabled)
+                    await setPluginEnabled(name, false);
+                ok = false;
+                reason = '保存插件列表失败。请检查权限后重试 / Could not save the plugin list. Check permissions and retry.';
+            }
+            else if (ok) {
+                const remaining = new Set([...componentNames.keys()].filter(id => !keepOff?.has(id)));
+                const waitUntil = Math.min(Date.now() + replayWaitMs, replayDeadline);
+                do {
+                    for (const entry of host.loader.entries()) {
+                        const id = loaderEntryId(entry).split(':').at(-1) ?? '';
+                        const entryName = entry.options.name;
+                        if (!remaining.has(id) || (entryName !== name && (entryName === undefined || packageOfEntryName(entryName) !== name)))
+                            continue;
+                        const fiber = entry.fiber;
+                        if (fiber !== undefined && (fiber.state === undefined || fiber.state === ACTIVE_FIBER_STATE)) {
+                            remaining.delete(id);
+                        }
+                    }
+                    const waitLeft = waitUntil - Date.now();
+                    if (remaining.size === 0 || waitLeft <= 0)
+                        break;
+                    await new Promise(resolve => setTimeout(resolve, Math.min(250, waitLeft)));
+                } while (!disposed);
+                if (remaining.size > 0) {
+                    replayPending = true;
+                    reason = '设置已保存，组件尚未加载。请重启 DSH 后查看 / Settings saved. If the components have not started, restart DSH.';
+                }
+            }
+        }
         logEvent(ok ? 'info' : 'error', 'toggle', `${name}: ${enabled ? 'on' : 'off'} ok=${String(ok)}`);
-        return { ok, reason, patchRows, userRows, patchWrite, carrierRows, isCarrier, bundleSwitch };
+        return { ok, reason, patchRows, patchWrite, carrierRows, isCarrier, bundleSwitch, replayPending };
     }
     /**
      * The plugin inventory the recovery surface is allowed to switch.
@@ -1306,9 +1694,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * loader side, every boot-loaded bundle plugin would read as "restart".
      */
     function liveNames() {
-        const live = new Set(listHotMounts());
+        const live = new Set(listLiveHotMounts());
         for (const entry of host.loader.entries()) {
-            if (entry.fiber === undefined)
+            if (!isLiveFiber(entry.fiber))
                 continue;
             if (entry.options.name !== undefined) {
                 live.add(entry.options.name);
@@ -1367,7 +1755,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 disabled = entry.disabled === true;
             }
             catch { /* an expression that cannot be evaluated is not a switch */ }
-            return { disabled, live: entry.fiber !== undefined };
+            return { disabled, live: isLiveFiber(entry.fiber) };
         });
     }
     /** A disabled loader row has no fiber but still makes its package switchable. */
@@ -1473,13 +1861,13 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         }
     }
     /** Every plugin command goes through the pnpm-drift recovery wrapper (#20). */
-    const runPlugin = async (profile, args, preserveProfilePolicy = false) => {
+    const runPlugin = async (profile, args, preserveProfilePolicy = false, run = commands.runPlugin) => {
         // 只在 add 上做：remove / install 不引入新包，没有要豁免的对象。
         if (Array.isArray(args) && args.includes('add')) {
             const targets = args.slice(args.indexOf('add') + 1).filter((arg) => typeof arg === 'string' && !arg.startsWith('-'));
             await preauthorizeLegacy(targets);
         }
-        return withHoistRecovery(commands.runPlugin, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
+        return withHoistRecovery(run, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
     };
     /** The same, minus the release-age bypass: for a fresh install pinned to a young release (#594). */
     const runPluginKeepingReleaseAge = (profile, args) => withHoistRecovery(commands.runPlugin, profile, args, activeProfileDir, { releaseAgeBypass: false, marketFlags });
@@ -1651,21 +2039,29 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             };
         }
     }
-    /** Resolved npm version for one dependency in a captured pnpm v9 importer. */
-    function capturedNpmVersion(snapshot, name) {
+    function capturedDependencies(snapshot) {
         if (!snapshot.present)
-            return null;
+            return undefined;
         try {
             const parsed = loadYaml(snapshot.contents.toString('utf8'));
-            const dependency = parsed?.importers?.['.']?.dependencies?.[name];
-            const raw = typeof dependency === 'string' ? dependency : dependency?.version;
-            if (typeof raw !== 'string')
-                return null;
-            return /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\(|$)/.exec(raw)?.[1] ?? null;
+            return parsed?.importers?.['.']?.dependencies;
         }
         catch {
-            return null;
+            return undefined;
         }
+    }
+    /** Resolved npm version for one dependency in a captured pnpm v9 importer. */
+    function capturedNpmVersion(snapshot, name) {
+        const dependency = capturedDependencies(snapshot)?.[name];
+        const raw = typeof dependency === 'string' ? dependency : dependency?.version;
+        if (typeof raw !== 'string')
+            return null;
+        return /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\(|$)/.exec(raw)?.[1] ?? null;
+    }
+    function lockRecordsRelease(snapshot, name, target) {
+        const dependency = capturedDependencies(snapshot)?.[name];
+        return typeof dependency === 'object' && dependency !== null
+            && dependency.specifier === target && dependency.version === target;
     }
     /** Restore lockfile bytes atomically, or restore the fact it was absent. */
     function restoreProfileLockfile(snapshot) {
@@ -1700,7 +2096,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * rewrites `latest` to an exact specifier during the add, and putting only
      * package.json back makes the next frozen install reject the profile.
      */
-    async function rollbackExactTarget(name, manifestBefore, lockfileBefore, target, keepRepairedLock = false, preserveProfilePolicy = false) {
+    async function rollbackExactTarget(name, manifestBefore, lockfileBefore, target, keepRepairedLock = false, preserveProfilePolicy = false, expectedGitCommit) {
         restoreProfileManifest(config.profile, manifestBefore, activeProfileDir);
         const preparedLock = restoreProfileLockfile(lockfileBefore);
         if (!preparedLock.ok)
@@ -1721,6 +2117,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         const add = await runPlugin(config.profile, marketFlags
             ? ['add', '--force', ...(preserveProfilePolicy ? [] : [RELEASE_AGE_OVERRIDE]), target]
             : ['add', target], preserveProfilePolicy);
+        // Read the resolution pnpm just wrote, before the saved lock replaces it.
+        const wrongCommit = expectedGitCommit !== undefined && gitIdentityCommit(target) !== expectedGitCommit;
         // Exact recovery targets deliberately pin versions/commits. Keep the
         // user's durable range, tag, floating github shortcut, or release URL.
         restoreProfileManifest(config.profile, manifestBefore, activeProfileDir);
@@ -1728,7 +2126,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // version or pinned Git manifest) disagrees with a missing/stale lock,
         // keep the exact add's repaired OLD resolution. Floating sources instead
         // need their captured importer/lock bytes back.
-        if (!keepRepairedLock || add.exitCode !== 0 || add.timedOut || add.cancelled) {
+        if (wrongCommit || !keepRepairedLock || add.exitCode !== 0 || add.timedOut || add.cancelled) {
             const restoredLock = restoreProfileLockfile(lockfileBefore);
             finalLockError = restoredLock.detail;
         }
@@ -1737,6 +2135,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         if (add.exitCode !== 0 || add.timedOut || add.cancelled) {
             return { ok: false, detail: failureDetail(add) };
         }
+        if (wrongCommit)
+            return { ok: false, detail: `the reinstall did not resolve to commit ${expectedGitCommit}` };
         if (!hasLoadableEntry(activeProfileDir, name)) {
             return { ok: false, detail: 'the previous source was reinstalled without a loadable entry' };
         }
@@ -1765,7 +2165,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      */
     function gitIdentityCommit(spec) {
         const fromGit = readGitResolutionCommit(config.profile, spec, activeProfileDir);
-        if (fromGit !== null)
+        if (fromGit !== null || repoOfTarget(spec)?.includes('#path:/'))
             return fromGit;
         const key = hostedRepoKey(spec);
         return key === null
@@ -1807,7 +2207,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             : gitTargetAtCommit(target, beforeCommit);
     }
     /** Restore a git-sourced update by re-adding the commit captured before it. */
-    async function rollbackGitBuild(name, manifestBefore, target, beforeCommit, lockfileBefore, keepRepairedLock, preserveProfilePolicy = false) {
+    async function rollbackGitBuild(name, manifestBefore, target, beforeCommit, beforeVersion, lockfileBefore, keepRepairedLock, preserveProfilePolicy = false) {
         // Preserve an already immutable durable spelling (including a pinned
         // codeload URL). Rewriting that source to github: while keeping the
         // repaired lock would make its importer disagree with package.json.
@@ -1816,16 +2216,305 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         if (rollbackTarget === null) {
             return { ok: false, detail: 'the previous git target is invalid; nothing to roll back to' };
         }
-        const rollback = await rollbackExactTarget(name, manifestBefore, lockfileBefore, rollbackTarget, keepRepairedLock, preserveProfilePolicy);
+        const rollback = await rollbackExactTarget(name, manifestBefore, lockfileBefore, rollbackTarget, keepRepairedLock, preserveProfilePolicy, beforeCommit);
         if (!rollback.ok)
             return rollback;
-        // What pnpm actually resolved, read back the way the identity was
-        // captured: the codeload tarball for GitHub, the git resolution otherwise.
-        const restoredCommit = gitIdentityCommit(rollbackTarget);
-        if (restoredCommit !== beforeCommit) {
-            return { ok: false, detail: `expected commit ${beforeCommit} after rollback, found ${restoredCommit ?? 'unknown'}` };
+        if (beforeVersion !== null && readInstalledVersion(config.profile, name, activeProfileDir) !== beforeVersion) {
+            return { ok: false, detail: `the reinstalled Git package does not have its previous version ${beforeVersion}` };
         }
         logEvent('info', 'update-rollback', `${name}: restored git build at ${beforeCommit}`);
+        return { ok: true, detail: null };
+    }
+    function verifyRestoredCheckout(name) {
+        if (!hasLoadableEntry(activeProfileDir, name, config.dshInstallDir)) {
+            throw new Error('the original checkout has no loadable entry at its saved location');
+        }
+    }
+    function checkingCheckoutRepair(round) {
+        return !disposed && checkoutRepairRound === round && performance.now() < round.deadline;
+    }
+    function reportCheckoutRepair(round, entries) {
+        if (disposed || checkoutRepairRound !== round)
+            return;
+        checkoutRepairRound = undefined;
+        if (checkoutRepairTimer !== undefined)
+            clearTimeout(checkoutRepairTimer);
+        checkoutRepairTimer = undefined;
+        checkoutRecovery = entries.length === 0 ? undefined : { checking: false, entries };
+    }
+    function checkoutRecoveryEntry(record, reason) {
+        let sourceExists = false;
+        try {
+            const link = recordedCheckoutLink(activeProfileDir, record.name, record.spec, record.rawTarget);
+            sourceExists = checkoutSourceExists(link);
+        }
+        catch { /* A moved or inaccessible checkout cannot be confirmed. */ }
+        return { name: record.name, reason, sourceExists };
+    }
+    function checkoutLinkOutstanding(record, manifest) {
+        if (manifest.ok && manifest.snapshot.dependencies[record.name] !== record.spec)
+            return false;
+        try {
+            return lstatSync(join(activeProfileDir, 'node_modules', record.name), { throwIfNoEntry: false }) === undefined;
+        }
+        catch {
+            return true;
+        }
+    }
+    function checkoutCommandBusy() {
+        return mutationBusy || commands.busy?.() === true || commands.packageWritesSettled?.() === false;
+    }
+    function clearCompletedCheckout(record) {
+        if (checkoutCommandBusy() || hasUnsettledPackageRun(activeProfileDir))
+            return;
+        withIdleProfile(activeProfileDir, () => {
+            if (checkoutCommandBusy() || hasUnsettledPackageRun(activeProfileDir))
+                return;
+            const manifest = captureUpdateManifest();
+            if (checkoutLinkOutstanding(record, manifest))
+                return;
+            const latest = checkoutLinks.list();
+            const kept = latest.filter(item => item.name !== record.name || item.spec !== record.spec || item.rawTarget !== record.rawTarget);
+            if (kept.length !== latest.length)
+                checkoutLinks.save(kept);
+        });
+    }
+    function tickCheckoutRepair(round, attempt) {
+        if (disposed || checkoutRepairRound !== round)
+            return;
+        if (performance.now() >= round.deadline) {
+            let records = round.records;
+            try {
+                records = checkoutLinks.list();
+            }
+            catch { /* Report the last readable records. */ }
+            const manifest = captureUpdateManifest();
+            const entries = records
+                .filter(record => checkoutLinkOutstanding(record, manifest))
+                .map(record => checkoutRecoveryEntry(record, round.reason));
+            if (entries.length > 0) {
+                logEvent('warn', 'checkout-recovery', `automatic checkout recovery stopped after 30 seconds (${round.reason})`);
+            }
+            reportCheckoutRepair(round, entries);
+            return;
+        }
+        // The clock also runs while the host helper is pending, so a stalled
+        // import or callback cannot extend the round. Every write checks it again.
+        if (attempt && !round.inFlight) {
+            round.inFlight = true;
+            void repairCheckoutLinks(round).finally(() => { round.inFlight = false; });
+        }
+        if (checkoutRepairRound !== round)
+            return;
+        checkoutRepairTimer = setTimeout(() => {
+            checkoutRepairTimer = undefined;
+            tickCheckoutRepair(round, true);
+        }, Math.min(CHECKOUT_REPAIR_INTERVAL_MS, round.deadline - performance.now()));
+        checkoutRepairTimer.unref?.();
+    }
+    function startCheckoutRepair(switchedName) {
+        if (disposed || checkoutRepairRound !== undefined)
+            return;
+        let records;
+        try {
+            records = checkoutLinks.list();
+        }
+        catch (error) {
+            logEvent('warn', 'checkout-recovery', `could not read pending local checkout links — ${String(error)}`);
+            return;
+        }
+        if (records.length === 0) {
+            checkoutRecovery = undefined;
+            return;
+        }
+        if (switchedName !== undefined) {
+            const switchedRecord = records.find(record => record.name === switchedName);
+            if (switchedRecord === undefined)
+                return;
+            // A successful switch or one whose synchronous rollback reconnected the
+            // link must not reopen some other package's expired recovery.
+            if (!checkoutLinkOutstanding(switchedRecord, captureUpdateManifest())) {
+                try {
+                    clearCompletedCheckout(switchedRecord);
+                }
+                catch (error) {
+                    logEvent('warn', 'checkout-recovery', `could not clear a completed checkout switch record — ${String(error)}`);
+                }
+                return;
+            }
+        }
+        const round = {
+            deadline: performance.now() + CHECKOUT_REPAIR_WAIT_MS, inFlight: false, reason: 'profile-busy', records,
+        };
+        checkoutRepairRound = round;
+        checkoutRecovery = { checking: true, entries: [] };
+        tickCheckoutRepair(round, switchedName === undefined);
+    }
+    function checkoutRepairBlocked(round) {
+        if (!checkingCheckoutRepair(round))
+            return true;
+        if (checkoutCommandBusy()) {
+            round.reason = 'profile-busy';
+            return true;
+        }
+        if (hasUnsettledPackageRun(activeProfileDir)) {
+            round.reason = 'package-run';
+            return true;
+        }
+        return false;
+    }
+    async function repairCheckoutLinks(round) {
+        try {
+            round.records = checkoutLinks.list();
+            if (round.records.length === 0) {
+                reportCheckoutRepair(round, []);
+                return;
+            }
+            if (checkoutRepairBlocked(round))
+                return;
+            const repairLocked = () => {
+                if (checkoutRepairBlocked(round))
+                    return false;
+                const records = checkoutLinks.list();
+                const current = captureUpdateManifest();
+                if (!current.ok)
+                    throw new Error(current.detail);
+                const lockfile = captureProfileLockfile();
+                if (!lockfile.ok)
+                    throw new Error(lockfile.detail);
+                const lockedDependencies = capturedDependencies(lockfile.snapshot);
+                const kept = [];
+                for (const record of records) {
+                    if (current.snapshot.dependencies[record.name] !== record.spec)
+                        continue;
+                    try {
+                        const link = recordedCheckoutLink(activeProfileDir, record.name, record.spec, record.rawTarget);
+                        if (lstatSync(link.path, { throwIfNoEntry: false }) !== undefined)
+                            continue;
+                        const locked = lockedDependencies?.[record.name];
+                        if (typeof locked === 'object' && locked !== null && locked.specifier !== record.spec) {
+                            throw new Error('the lockfile now records a different source');
+                        }
+                        restoreCheckoutLink(link, false, () => verifyRestoredCheckout(record.name));
+                        logEvent('info', 'update-rollback', `${record.name}: reconnected the local checkout after the source switch`);
+                    }
+                    catch (error) {
+                        kept.push(record);
+                        logEvent('warn', 'update-rollback', `${record.name}: could not reconnect the saved local checkout — ${String(error)}`);
+                    }
+                }
+                if (kept.length !== records.length)
+                    checkoutLinks.save(kept);
+                reportCheckoutRepair(round, kept.map(record => checkoutRecoveryEntry(record, 'check-failed')));
+                return true;
+            };
+            const repaired = withIdleProfile(activeProfileDir, repairLocked);
+            if (repaired === null && !checkoutRepairBlocked(round)) {
+                round.reason = 'writer-lock';
+                checkoutHostLock ??= loadHostProfileLock(config.dshInstallDir ?? findDshInstallDir());
+                const hostLock = await checkoutHostLock;
+                if (checkoutRepairBlocked(round))
+                    return;
+                if (hostLock === null) {
+                    if (!checkoutHostLockUnavailableLogged) {
+                        checkoutHostLockUnavailableLogged = true;
+                        logEvent('warn', 'checkout-recovery', 'host checkout lock helper unavailable; only unoccupied profile locks can be used');
+                    }
+                }
+                else {
+                    try {
+                        await hostLock(join(activeProfileDir, 'package.json'), async () => repairLocked(), { waitMs: 0 });
+                    }
+                    catch (error) {
+                        if (!(error instanceof Error) || !error.message.includes('timed out waiting for the writer lock'))
+                            throw error;
+                    }
+                }
+            }
+        }
+        catch (error) {
+            if (checkingCheckoutRepair(round)) {
+                logEvent('warn', 'checkout-recovery', `could not settle pending local checkout links — ${String(error)}`);
+                reportCheckoutRepair(round, round.records.map(record => checkoutRecoveryEntry(record, 'check-failed')));
+            }
+        }
+    }
+    function entriesExcept(entries, name) {
+        const other = { ...entries };
+        delete other[name];
+        return other;
+    }
+    function bundleRowsExcept(snapshot, name) {
+        if (!snapshot.profileBundles.present)
+            return [];
+        const rows = snapshot.profileBundles.value;
+        return Array.isArray(rows) ? rows.filter(row => row !== name) : rows;
+    }
+    function restoreLinkedUpdate(name, source, restoreProfile) {
+        const busy = { ok: false, detail: 'another plugin operation is running' };
+        if (commands.busy?.() === true || commands.packageWritesSettled?.() === false)
+            return busy;
+        try {
+            return withIdleProfile(activeProfileDir, () => restoreLinkedUpdateLocked(name, source, restoreProfile)) ?? busy;
+        }
+        catch (error) {
+            return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+        }
+    }
+    function restoreLinkedUpdateLocked(name, source, restoreProfile) {
+        const current = captureUpdateManifest();
+        if (!current.ok)
+            return { ok: false, detail: current.detail };
+        const before = source.manifestBefore;
+        const previous = before.dependencies[name];
+        const installed = current.snapshot.dependencies[name];
+        const release = isGitHubReleaseTarballSpec(source.target);
+        const installedReplacement = installed === source.target;
+        if (installed !== previous && (!restoreProfile || !installedReplacement)) {
+            return { ok: false, detail: 'the installed source cannot be attributed to this switch' };
+        }
+        const lockNow = restoreProfile ? captureProfileLockfile() : null;
+        const lockBefore = source.lockfileBefore;
+        if (lockNow !== null) {
+            if (!lockBefore.ok)
+                return { ok: false, detail: lockBefore.detail };
+            if (!lockNow.ok)
+                return { ok: false, detail: lockNow.detail };
+            const dependenciesMatch = isDeepStrictEqual(entriesExcept(before.dependencies, name), entriesExcept(current.snapshot.dependencies, name));
+            const bundleRowsMatch = isDeepStrictEqual(bundleRowsExcept(before, name), bundleRowsExcept(current.snapshot, name));
+            const lockedDependenciesMatch = isDeepStrictEqual(entriesExcept(capturedDependencies(lockBefore.snapshot), name), entriesExcept(capturedDependencies(lockNow.snapshot), name));
+            if (!dependenciesMatch || !bundleRowsMatch || !lockedDependenciesMatch) {
+                return { ok: false, detail: 'other profile dependencies or bundle rows changed during the switch' };
+            }
+        }
+        // pnpm can materialize a release and write its exact URL to the lockfile
+        // before it changes package.json. Require new evidence for this importer
+        // before moving an occupied package slot with the original declaration.
+        const landedRelease = release && lockNow?.ok === true && lockBefore.ok
+            && !lockRecordsRelease(lockBefore.snapshot, name, source.target)
+            && lockRecordsRelease(lockNow.snapshot, name, source.target);
+        restoreCheckoutLink(source.link, restoreProfile && (installedReplacement || landedRelease), () => {
+            verifyRestoredCheckout(name);
+            if (!restoreProfile)
+                return;
+            try {
+                restoreProfileManifest(config.profile, before, activeProfileDir);
+                const restored = captureUpdateManifest();
+                if (!restored.ok || restored.snapshot.dependencies[name] !== previous)
+                    throw new Error('could not restore the local dependency declaration');
+                if (lockBefore.ok) {
+                    const locked = restoreProfileLockfile(lockBefore.snapshot);
+                    if (!locked.ok)
+                        throw new Error(locked.detail ?? 'could not restore the previous lockfile');
+                }
+            }
+            catch (error) {
+                restoreProfileManifest(config.profile, current.snapshot, activeProfileDir);
+                if (lockNow?.ok)
+                    restoreProfileLockfile(lockNow.snapshot);
+                throw error;
+            }
+        });
         return { ok: true, detail: null };
     }
     async function executeUpdateRollback(name, manifestBefore, source, preserveProfilePolicy = false) {
@@ -1833,8 +2522,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             return rollbackNpmBuild(name, manifestBefore, source.beforeVersion, source.lockfileBefore, preserveProfilePolicy);
         }
         if (source.kind === 'git') {
-            return rollbackGitBuild(name, manifestBefore, source.target, source.beforeCommit, source.lockfileBefore, source.keepRepairedLock, preserveProfilePolicy);
+            return rollbackGitBuild(name, manifestBefore, source.target, source.beforeCommit, source.beforeVersion, source.lockfileBefore, source.keepRepairedLock, preserveProfilePolicy);
         }
+        if (source.kind === 'linked-checkout')
+            return restoreLinkedUpdate(name, source, true);
         return rollbackUpdateBuild(name, manifestBefore, true, preserveProfilePolicy);
     }
     const pendingRollbacks = new Map();
@@ -1906,6 +2597,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // #662: the removal is confirmed — drop the host bridge link the boot
         // projection may have left pointing at the now-gone package.
         removeDanglingHostBridge(name, activeProfileDir, config.dshInstallDir ?? findDshInstallDir());
+        // #1191: a `link:` install leaves its junction behind on Windows, and the
+        // next install of the same name then fails renaming over it.
+        removeLeftoverProfileLink(config.profile, name, activeProfileDir);
         // Kept on the host path too, and deliberately: `setEntryDisabled` only
         // scans the entries THIS process can see by name and returns false when
         // none match, so it costs a lookup — and it preserves what #213 is about.
@@ -1917,7 +2611,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         if (native) {
             logEvent('info', 'uninstall', `${name} ships or depends on a native addon; a restart is needed before it can be installed again`);
         }
-        const cleanedOwned = removeRowBlocks(userPatchPath, ownedRows);
+        const cleanedOwned = removeRowBlocks(userPatchPath, ownedRows, name);
         if (!cleanedOwned.ok)
             logEvent('warn', 'uninstall', `patch rows could not be cleared — ${cleanedOwned.reason}`);
         else
@@ -1999,6 +2693,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             logEvent('warn', 'install', `bundle resolution check failed: ${error instanceof Error ? error.message : String(error)}`);
             return [];
         }
+    }
+    async function refuseWorkspaceRoot(target, name, response) {
+        const root = await mismatchedWorkspaceRoot(target, name, region);
+        if (root === null)
+            return false;
+        logEvent('warn', 'install-rejected', `${name}: ${target} resolves to workspace root ${root}`);
+        sendJson(response, 400, {
+            error: `这条收录链接指向仓库根包「${root}」。请到收录仓库反馈，补上「${name}」的子目录或 npm 来源。 / This entry points to the repository root (${root}). Ask the catalog maintainers to link the subdirectory or npm release for ${name}.`,
+        });
+        return true;
     }
     /**
      * Whether a `#path:` target still points at a directory that exists.
@@ -2098,10 +2802,37 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
             const errors = [];
             let installed = 0;
-            for (const [name, spec] of retryDependencies) {
+            let activeRunPlugin = runPlugin;
+            let runtimeHandoffs = 0;
+            const MAX_RUNTIME_HANDOFFS = 8;
+            for (let index = 0; index < retryDependencies.length; index += 1) {
+                const [name, spec] = retryDependencies[index];
                 const target = /^(?:file|link|github|git\+|https?):/.test(spec) ? spec : `${name}@${spec}`;
+                let item = null;
                 try {
-                    const item = await runPlugin(config.profile, ['add', target]);
+                    item = await activeRunPlugin(config.profile, ['add', target]);
+                    // #1358: HMR can reload the market itself mid-restore, disposing the
+                    // runtime closure held by this in-flight loop. Hand off to the newly
+                    // mounted runtime for the same profile instead of failing the rest of
+                    // the backup against a disposed runtime.
+                    while (item.runtimeDisposed === true && runtimeHandoffs < MAX_RUNTIME_HANDOFFS) {
+                        const replacement = await commandRuntime?.waitForReplacement?.(activeRunPlugin);
+                        if (replacement === null || replacement === undefined || replacement === activeRunPlugin)
+                            break;
+                        runtimeHandoffs += 1;
+                        activeRunPlugin = replacement;
+                        logEvent('warn', 'restore', `market runtime was reloaded during restore; continuing from ${name} on the new runtime`);
+                        item = await activeRunPlugin(config.profile, ['add', target]);
+                    }
+                    if (item.runtimeDisposed === true) {
+                        const remaining = retryDependencies.slice(index);
+                        const reason = `宿主重载或停止了插件市场，未能继续安装此插件（共 ${String(remaining.length)} 个未安装）。请重启 DSH 后重新导入备份。 / The host reloaded or stopped the market before this plugin could be installed (${String(remaining.length)} remaining). Restart DSH and restore the backup again.`;
+                        logEvent('warn', 'restore', `aborted restore after runtime disposal with ${String(remaining.length)} plugin(s) not attempted`);
+                        for (const [pendingName] of remaining) {
+                            errors.push({ name: pendingName, error: reason });
+                        }
+                        break;
+                    }
                     if (item.exitCode === 0 && !item.timedOut && !item.cancelled
                         && existsSync(join(activeProfileDir, 'node_modules', name, 'package.json'))) {
                         installed += 1;
@@ -2110,9 +2841,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             current.dsh ??= {};
                             current.dsh.profile ??= {};
                             current.dsh.profile.bundles ??= [];
-                            if (!current.dsh.profile.bundles.includes(name))
+                            if (!current.dsh.profile.bundles.includes(name)) {
                                 current.dsh.profile.bundles.push(name);
-                            writeFileSync(manifestFile, `${JSON.stringify(current, null, 2)}\n`);
+                                writeFileSync(manifestFile, `${JSON.stringify(current, null, 2)}\n`);
+                            }
                         }
                         continue;
                     }
@@ -2121,10 +2853,13 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 catch (error) {
                     errors.push({ name, error: error instanceof Error ? error.message : String(error) });
                 }
-                const current = JSON.parse(readFileSync(manifestFile, 'utf8'));
-                if (current.dependencies !== undefined)
-                    delete current.dependencies[name];
-                writeFileSync(manifestFile, `${JSON.stringify(current, null, 2)}\n`);
+                if (item?.wroteNothing !== true) {
+                    const current = JSON.parse(readFileSync(manifestFile, 'utf8'));
+                    if (current.dependencies !== undefined && Object.hasOwn(current.dependencies, name)) {
+                        delete current.dependencies[name];
+                        writeFileSync(manifestFile, `${JSON.stringify(current, null, 2)}\n`);
+                    }
+                }
             }
             if (installed === 0 && retryDependencies.length > 0) {
                 restored.rollback();
@@ -2154,6 +2889,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         }
     }
     const legacyHandlers = new Map();
+    // In-memory replays created by `invokeLegacy` (deferred drain, v1 async
+    // continuation) already passed external HTTP admission on the original
+    // request; their `source.socket` may be closed (`remoteAddress === undefined`)
+    // by the time replay runs, so post-read admission only guards external reads.
+    const internalReplays = new WeakSet();
     const captureLegacy = (path, route) => {
         legacyHandlers.set(path, route.handler);
         return route;
@@ -2172,6 +2912,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             headers: { ...source.headers },
             socket: source.socket,
         });
+        internalReplays.add(replay);
         if (options?.drainCall !== undefined)
             drainCalls.set(replay, options.drainCall);
         let status = 200;
@@ -2212,14 +2953,14 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         return true;
     };
     /**
-     * Pin a GitHub shortcut to its current commit when the region has no proxy.
+     * Resolve the default GitHub commit for an install that needs an immutable target.
      *
      * `acceleratedTarget` deliberately leaves global installs to pnpm, but a
      * deferred drain operation must name one immutable artifact. Without this, a
      * bare `github:owner/repo` (and a `#path:` selector) could never satisfy the
      * exact-target gate in the global region.
      */
-    const pinDrainGithubTarget = async (target, region) => {
+    const pinGithubTarget = async (target, region) => {
         if (githubCommitOfTarget(target) !== null)
             return target;
         const match = /^github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(target);
@@ -2369,6 +3110,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         const target = entry === null ? null : restoreTargetForLocal(entry, evidence.identities);
         return target !== null && NPM_NAME_RE.test(target) ? target : null;
     };
+    // Snapshot reads can resolve blocked catalog aliases using the last
+    // successful catalog lookup, without starting network work of their own.
+    let notificationCatalog = [];
     /**
      * The two inputs `checkUpdates` needs beyond the profile itself: which
      * packages follow a release channel, and which local/generation installs
@@ -2397,8 +3141,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         // empty, and an empty map authorizes nothing.
         const catalogNpmByRepo = new Map();
         const releaseSources = new Map();
+        const sourceMigrationFor = new Map();
+        let lookupFailed = false;
         try {
             const registry = await loadRegistry();
+            notificationCatalog = registry.plugins;
             for (const [name, spec] of Object.entries(installed)) {
                 const source = onlineSourceOf(registry.plugins, name, spec);
                 if (source !== null)
@@ -2408,6 +3155,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 const unique = new Map(releases.map(value => [JSON.stringify(value), value]));
                 if (unique.size === 1)
                     releaseSources.set(name, [...unique.values()][0]);
+                // Keep migration hints in the shared result: a background refresh
+                // must not erase the action the Installed page already displayed.
+                const migration = findGitToNpmMigration(registry.plugins, spec);
+                if (migration !== null)
+                    sourceMigrationFor.set(name, migration);
+                else if (isRegistryRangeSpec(spec)) {
+                    const rename = findCatalogRename(registry.plugins, name);
+                    if (rename !== null && installed[rename.target] === undefined) {
+                        sourceMigrationFor.set(name, { kind: 'npm-rename', from: name, target: rename.target });
+                    }
+                }
             }
             for (const plugin of registry.plugins) {
                 if (plugin.npm === null || plugin.npm === undefined)
@@ -2418,10 +3176,112 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             }
         }
         catch (error) {
+            lookupFailed = true;
             logEvent('warn', 'updates', `package source lookup failed — ${error instanceof Error ? error.message : String(error)}`);
         }
-        return { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources };
+        return { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources, sourceMigrationFor, lookupFailed };
     }
+    /** The host disables a bundle by removing it from the boot composition. */
+    const unbundledPackages = (names, manifests, live) => {
+        const composed = new Set(readProfileBundles(activeProfileDir));
+        return names.filter(name => {
+            if (INBOX_BUNDLES.has(name) || composed.has(name) || live.has(name))
+                return false;
+            const manifest = manifests.get(name);
+            return typeof manifest === 'object' && manifest !== null && manifest.dsh?.bundle !== undefined
+                && !bundlePatchIsEmpty(join(activeProfileDir, 'node_modules', name));
+        });
+    };
+    const updateNotifications = createUpdateNotificationMonitor({
+        boot: BOOT_ID,
+        // Keep read receipts scoped across restarts without sending local paths.
+        profileKey: createHash('sha256').update(activeProfileDir).digest('hex'),
+        enabled: marketState.backgroundUpdateChecks === true,
+        intervalHours: marketState.backgroundUpdateIntervalHours,
+        // A learned blocker (#1252) holds the offered updates that would stop or
+        // fail on it. On the official Desktop bridge (no market options) and on
+        // Desktop hosts that is every one, as before; checkUpdates holds young
+        // releases on those hosts too (#945). Elsewhere the update route never
+        // stops on a blocker, and it sends most updates as an `add`, which it
+        // retries once with the release-age bypass (#39) when pnpm refuses it for
+        // a young lockfile entry, so those rows stay offered. A floating git
+        // source may go out as `pnpm update <name>` instead; that verb gets no
+        // retry and fails on the blocker, so its row stays held.
+        overlay: updates => {
+            if (!marketFlags || config.desktopHost === true)
+                return applyProfileBlockers(updates, activeProfileDir);
+            const installed = readInstalled(config.profile, activeProfileDir);
+            return applyProfileBlockers(updates, activeProfileDir, Date.now(), name => {
+                const spec = installed[name];
+                return spec === undefined || mayUpdateGitInPlace(spec);
+            });
+        },
+        inventory: () => {
+            const installed = readInstalled(config.profile, activeProfileDir);
+            const commits = readLockCommits(config.profile, activeProfileDir);
+            const runtime = dshHostInfo();
+            return {
+                context: JSON.stringify([activeProfileDir, activeChannel(), config.region, marketState.githubProxy, runtime?.version ?? null, [...corePackageNames(runtime?.directory ?? null)].sort()]),
+                packages: Object.fromEntries(Object.entries(installed).map(([name, spec]) => [name, JSON.stringify([
+                        spec, readInstalledVersion(config.profile, name, activeProfileDir),
+                        readGitResolutionCommit(config.profile, spec, activeProfileDir),
+                        commits.get(hostedRepoKey(spec) ?? '') ?? null,
+                        // A local package can switch forks at the same path and version.
+                        // Reuse its manifest/checkout evidence, without scanning a directory
+                        // tree or changing the authority of explicit git/npm sources.
+                        /^(?:file|link):/i.test(spec)
+                            ? readInstalledRepoEvidence(config.profile, name, spec, activeProfileDir) : null,
+                    ])])),
+            };
+        },
+        preferences: () => {
+            const state = readMarketState(activeProfileDir);
+            const installed = readInstalled(config.profile, activeProfileDir);
+            const names = Object.keys(installed);
+            const patchFlags = packagePatchFlags(host, activeProfileDir, names, readUserPatchState(userPatchPath));
+            const manifests = new Map(names.map(name => [name, readInstalledManifest(config.profile, name, activeProfileDir)]));
+            const inactive = new Set([...state.disabled, ...patchFlags.disabled, ...unbundledPackages(names, manifests, liveNames())]);
+            const savedBlocked = new Set(state.blocked ?? []);
+            const blocked = new Set(savedBlocked);
+            if (savedBlocked.size > 0) {
+                for (const [name, spec] of Object.entries(installed)) {
+                    if (blocked.has(name))
+                        continue;
+                    // Resolve against the current source, not a stored name-to-name
+                    // map: a local package can change its repository at the same path.
+                    const evidence = readInstalledRepoEvidence(config.profile, name, spec, activeProfileDir);
+                    const entry = findCatalogEntryForLocal(notificationCatalog, name, evidence.identities, evidence.hints);
+                    if (entry !== null && savedBlocked.has(entry.npm || entry.name))
+                        blocked.add(name);
+                }
+            }
+            return { updateExempt: state.updateExempt ?? [], disabled: [...inactive], blocked: [...blocked] };
+        },
+        check: async (force) => {
+            const installed = readInstalled(config.profile, activeProfileDir);
+            if (Object.keys(installed).length === 0)
+                return { updates: {} };
+            const { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources, sourceMigrationFor, lookupFailed } = await updateCheckInputs();
+            const runtime = dshHostInfo();
+            const checked = await checkUpdates(config.profile, force, activeProfileDir, channelFor, onlineSourceFor, catalogNpmByRepo, {
+                holdYoungReleases: config.desktopHost === true, releaseSources,
+                ...(runtime?.version == null ? {} : { hostCompatibility: {
+                        version: runtime.version,
+                        packages: corePackageNames(runtime.directory ?? null),
+                        lookupVersion: async (name, version) => (await discoveryManifests.lookup([name], routesFor(region).npmRegistry, { record: false, versions: new Map([[name, version]]) }))[name] ?? null,
+                    } }),
+            });
+            const updates = {};
+            for (const [name, status] of Object.entries(checked)) {
+                const sourceMigration = sourceMigrationFor.get(name);
+                updates[name] = { ...status,
+                    ...(sourceMigration === undefined ? {} : { sourceMigration }),
+                    ...(lookupFailed ? { checkFailed: true, checkError: 'unavailable' } : {}),
+                };
+            }
+            return { updates, ...(lookupFailed ? { error: 'Plugin sources could not be checked. Try again later.' } : {}) };
+        },
+    });
     /**
      * Pre-install host compatibility refusal, shared by the update route and
      * the fresh-install route (#404/#473 convention, extended to installs).
@@ -2483,6 +3343,37 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         });
         return true;
     }
+    async function isPackageAllowedByPolicy(packageName, policy, catalogEntry, spec) {
+        const repo = typeof spec === 'string' ? repoOfTarget(spec)?.split('#')[0] ?? null : null;
+        const repoUrl = repo !== null ? `https://github.com/${repo}` : undefined;
+        if (policy.deny.length > 0) {
+            if (catalogEntry != null && !entryAllowed(catalogEntry, null, policy.deny))
+                return false;
+            if (!entryAllowed({ name: packageName, npm: packageName, url: repoUrl }, null, policy.deny))
+                return false;
+        }
+        if (policy.allow === null)
+            return true;
+        if (policy.allow.length === 0)
+            return false;
+        if (catalogEntry != null && entryAllowed(catalogEntry, policy.allow, policy.deny))
+            return true;
+        if (entryAllowed({ name: packageName, npm: packageName, url: repoUrl }, policy.allow, policy.deny))
+            return true;
+        if (catalogEntry === undefined) {
+            try {
+                const registry = await loadRegistry();
+                const key = packageName.toLowerCase();
+                const matched = registry.plugins.find(p => (typeof p.npm === 'string' && p.npm.toLowerCase() === key) || p.name.toLowerCase() === key);
+                if (matched !== undefined && entryAllowed(matched, policy.allow, policy.deny))
+                    return true;
+            }
+            catch {
+                // Fail closed when the catalog cannot be read under an active allowlist.
+            }
+        }
+        return false;
+    }
     /**
      * Every market route goes through the host's own request gate first (#603).
      *
@@ -2497,20 +3388,210 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
      * is `dsh web` reached through a proxy or a tunnel, which this covers.
      */
     const enforceHostGate = config.desktopHost !== true;
+    // Every dispose the host hands back is recorded as it arrives, so a later
+    // registration that throws can undo the ones before it: `webServer.register`
+    // fails when another plugin already owns the path, and by then the routes
+    // registered earlier have no other owner (#1309).
+    const settledRoutes = [];
     const registerRoute = (route) => {
-        if (!enforceHostGate)
-            return host.webServer.register(route);
         const handler = route.handler;
-        return host.webServer.register({
-            ...route,
-            handler: (request, response) => {
-                if (refuseUnadmitted(request, response))
-                    return;
-                return handler(request, response);
-            },
-        });
+        const dispose = enforceHostGate
+            ? host.webServer.register({
+                ...route,
+                handler: (request, response) => {
+                    if (refuseUnadmitted(request, response))
+                        return;
+                    return handler(request, response);
+                },
+            })
+            : host.webServer.register(route);
+        settledRoutes.push(dispose);
+        return dispose;
     };
-    const disposers = [
+    const readAdmittedRawBody = async (request, response, maxBytes, options) => {
+        let raw;
+        try {
+            raw = await readRawBody(request, maxBytes, options);
+        }
+        catch (error) {
+            if (error instanceof RequestBodyTimeoutError) {
+                sendBodyTimeout(request, response);
+                return { ok: false };
+            }
+            throw error;
+        }
+        if (!internalReplays.has(request) && enforceHostGate && refuseUnadmitted(request, response)) {
+            return { ok: false };
+        }
+        return { ok: true, value: raw };
+    };
+    const readAdmittedJsonBody = async (request, response, options) => {
+        const maxBytes = options?.maxBytes ?? 4096;
+        let rawRead;
+        try {
+            rawRead = await readAdmittedRawBody(request, response, maxBytes, options);
+        }
+        catch (error) {
+            if (options?.invalidAsNull === true && error instanceof RequestBodyTooLargeError) {
+                sendJson(response, 413, { ok: false, error: error.message }, { connection: 'close' });
+                return { ok: false };
+            }
+            throw error;
+        }
+        if (!rawRead.ok)
+            return rawRead;
+        if (rawRead.value.length === 0 && options?.allowEmpty === true) {
+            return { ok: true, value: null };
+        }
+        try {
+            return { ok: true, value: JSON.parse(rawRead.value.toString('utf8')) };
+        }
+        catch (error) {
+            if (options?.invalidAsNull === true && error instanceof SyntaxError) {
+                return { ok: true, value: null };
+            }
+            throw error;
+        }
+    };
+    const telemetryOptions = {
+        version: marketVersion(),
+        hostVersion: () => dshHostInfo()?.version ?? null,
+        kind: () => (config.desktopHost === true ? 'desktop' : 'web'),
+        region: () => region,
+    };
+    /**
+     * In-process reload of the market itself (see src/self-reload.ts).
+     *
+     * Available when the host can replace modules (its HMR service, DSH 0.2.1
+     * and later) and the market is an installed package of this profile — a
+     * development checkout has no newer files on disk to switch to.
+     */
+    const selfPackageName = () => ['dshmarket', 'dsh-market'].find(candidate => readInstalled(config.profile, activeProfileDir)[candidate] !== undefined) ?? null;
+    const hostHmr = () => asHmr(host.get?.('hmr'));
+    const selfReloadAvailable = () => hostHmr() !== undefined && host.get?.('profileContext') !== undefined && selfPackageName() !== null;
+    // Announced once the routes below are up; handlers read it lazily.
+    let instanceClaim;
+    // Built by a function rather than inline: if one registration throws, the
+    // partially evaluated array is dropped and the disposers already collected
+    // in `settledRoutes` are the only handle left to undo them (#1309).
+    const buildRouteTable = () => [
+        // The market page was opened. The page says so once per load; the count
+        // keeps the first one of each UTC day and ignores the rest. Answered at
+        // once: the page never waits on a network round trip for a count.
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/telemetry/opened',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                void sendOpened(telemetryOptions);
+                response.writeHead(204);
+                response.end();
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/telemetry',
+            handler: async (request, response) => {
+                if (request.method === 'GET') {
+                    sendJson(response, 200, { enabled: readTelemetryState().enabled && getPolicy().telemetry !== false, ...(getPolicy().telemetry === false ? { locked: true } : {}) });
+                    return;
+                }
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'GET, POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                if (getPolicy().telemetry === false) {
+                    sendJson(response, 403, { ok: false, code: 'locked', error: '你的组织已关闭匿名使用统计，这里不能改。 / Your organization turned the anonymous count off; it cannot be changed here.' });
+                    return;
+                }
+                try {
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
+                    if (body === null || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
+                        sendJson(response, 400, { error: 'enabled must be a boolean' });
+                        return;
+                    }
+                    setTelemetryEnabled(body.enabled);
+                    sendJson(response, 200, { ok: true, enabled: body.enabled });
+                }
+                catch {
+                    sendJson(response, 400, { error: '没能保存这个设置，请再试一次。 / Could not save this setting. Try again.' });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/update-notifications',
+            handler: async (request, response) => {
+                if (request.method === 'GET') {
+                    sendJson(response, 200, updateNotifications.snapshot());
+                    return;
+                }
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'GET, POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                try {
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
+                    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+                        sendJson(response, 400, { error: 'expected an update-check setting or check request' });
+                        return;
+                    }
+                    const { enabled, intervalHours, check } = body;
+                    if ((enabled !== undefined && typeof enabled !== 'boolean') || (check !== undefined && check !== true)
+                        || (intervalHours !== undefined && !isUpdateCheckIntervalHours(intervalHours))
+                        || (enabled === undefined && intervalHours === undefined && check === undefined)) {
+                        sendJson(response, 400, { error: 'enabled must be a boolean; intervalHours must be 6, 12, 72 or 168; check must be true' });
+                        return;
+                    }
+                    if (typeof enabled === 'boolean' || isUpdateCheckIntervalHours(intervalHours)) {
+                        const state = readMarketState(activeProfileDir);
+                        if (typeof enabled === 'boolean')
+                            state.backgroundUpdateChecks = enabled;
+                        if (isUpdateCheckIntervalHours(intervalHours))
+                            state.backgroundUpdateIntervalHours = intervalHours;
+                        // Validate the complete request, then persist both choices before
+                        // changing the live timer. Partial preference writes keep the other.
+                        writeMarketState(activeProfileDir, state);
+                        marketState.backgroundUpdateChecks = state.backgroundUpdateChecks;
+                        marketState.backgroundUpdateIntervalHours = state.backgroundUpdateIntervalHours;
+                        if (isUpdateCheckIntervalHours(intervalHours))
+                            updateNotifications.setIntervalHours(intervalHours);
+                        if (typeof enabled === 'boolean')
+                            updateNotifications.setEnabled(enabled);
+                    }
+                    if (check === true)
+                        await updateNotifications.check(true);
+                    sendJson(response, 200, updateNotifications.snapshot());
+                }
+                catch {
+                    sendJson(response, 400, { error: 'Could not change update checks. Try again.' });
+                }
+            },
+        }),
         registerRoute({
             kind: 'exact',
             path: '/dsh-market/api/v1/capabilities',
@@ -2576,8 +3657,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources } = await updateCheckInputs();
-                    const updates = await checkUpdates(config.profile, forceCheckFrom(request), activeProfileDir, channelFor, onlineSourceFor, catalogNpmByRepo, { holdYoungReleases: config.desktopHost === true, releaseSources });
+                    const updates = await updateNotifications.check(forceCheckFrom(request));
                     // `packages` carries the same objects the single-package endpoint
                     // returns, so one parser serves both. Only updatable ones: a badge
                     // wants the count, a panel wants the rows, and neither wants to
@@ -2588,7 +3668,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         name,
                         source: status.kind,
                         installedVersion: status.current ?? status.version,
-                        latestVersion: status.latest,
+                        latestVersion: status.compatibleVersion ?? status.latest,
                     }));
                     sendJson(response, 200, {
                         schema: UPDATE_API_V1_SCHEMA,
@@ -2623,8 +3703,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // The same inputs the market page builds, so a generation (#497)
                         // or a catalog-matched local package answers here with the
                         // release it can be compared against rather than with nothing.
-                        const { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources } = await updateCheckInputs();
-                        const update = (await checkUpdates(config.profile, force, activeProfileDir, channelFor, onlineSourceFor, catalogNpmByRepo, { holdYoungReleases: config.desktopHost === true, releaseSources }))[name];
+                        const update = (await updateNotifications.check(force))[name];
                         if (update === undefined) {
                             sendJson(response, 404, { schema: UPDATE_API_V1_SCHEMA, error: 'plugin is not installed' });
                             return;
@@ -2635,7 +3714,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 name,
                                 source: update.kind,
                                 installedVersion: update.current ?? update.version,
-                                latestVersion: update.latest,
+                                latestVersion: update.compatibleVersion ?? update.latest,
                                 updateAvailable: update.updateAvailable,
                                 channelSwitch: update.channelSwitch ?? null,
                             },
@@ -2659,7 +3738,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const packageName = typeof body.packageName === 'string' ? body.packageName : '';
                     if (!NPM_NAME_RE.test(packageName)) {
                         sendJson(response, 400, { schema: UPDATE_API_V1_SCHEMA, error: 'a valid package name is required' });
@@ -2690,6 +3772,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         });
                         return;
                     }
+                    // Public clients see the same actionable release as Installed. The
+                    // exact pin is carried through both immediate and drain execution.
+                    const compatibleTarget = async () => {
+                        const offered = body.force === true ? undefined : (await updateNotifications.check())[packageName];
+                        return offered?.updateAvailable === true ? offered.compatibleVersion : undefined;
+                    };
                     if (body.busyPolicy === 'drain') {
                         const support = drainCoordinator.support();
                         if (!support.supported) {
@@ -2704,9 +3792,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             });
                             return;
                         }
+                        const compatibleVersion = await compatibleTarget();
                         const replayBody = {
                             name: packageName,
                             ...(body.force === true ? { force: true } : {}),
+                            ...(compatibleVersion === undefined ? {} : { compatVersion: compatibleVersion }),
                         };
                         let intent;
                         try {
@@ -2852,10 +3942,13 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     }
                     const operation = operationsV1.create(packageName, installedVersion);
                     operationsV1.start(operation.operationId);
-                    void invokeLegacy('/dsh-market/update', request, 'POST', {
+                    // The ordinary public POST acknowledges with an operation ID before
+                    // network lookups, as it did before host-aware selection.
+                    void compatibleTarget().then(compatibleVersion => invokeLegacy('/dsh-market/update', request, 'POST', {
                         name: packageName,
                         ...(body.force === true ? { force: true } : {}),
-                    }).then(({ status, payload }) => {
+                        ...(compatibleVersion === undefined ? {} : { compatVersion: compatibleVersion }),
+                    })).then(({ status, payload }) => {
                         operationsV1.finish(operation.operationId, status, payload, readInstalledVersion(config.profile, packageName, activeProfileDir));
                     }).catch((error) => {
                         operationsV1.finish(operation.operationId, 500, { error: error instanceof Error ? error.message : String(error) }, readInstalledVersion(config.profile, packageName, activeProfileDir));
@@ -2904,7 +3997,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const operationId = typeof body.operationId === 'string' ? body.operationId : '';
                     const trackedOperation = operationsV1.get(operationId);
                     const legacyRollbackId = operationsV1.beginRollback(operationId);
@@ -2989,7 +4085,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 if (!sameOrigin(request))
                     return sendJson(response, 403, { error: 'untrusted origin' });
                 try {
-                    const body = await readJsonBody(request, MAX_BACKUP_BYTES + 4096);
+                    const read = await readAdmittedJsonBody(request, response, { maxBytes: MAX_BACKUP_BYTES + 4096 });
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     await withMutationLock(response, 'install', async () => {
                         pendingRollbacks.clear();
                         sendJson(response, 200, { ok: true, ...await restoreBackup(body.backup) });
@@ -3004,20 +4103,46 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             kind: 'exact',
             path: '/dsh-market/webdav',
             handler: async (request, response) => {
+                if (request.method === 'GET') {
+                    // #1058: whether a password is remembered, and for which address —
+                    // never the password itself.
+                    if (!sameOrigin(request))
+                        return sendJson(response, 403, { error: 'untrusted origin' });
+                    const stored = readWebdavSecret();
+                    return sendJson(response, 200, stored === null ? { remembered: false } : { remembered: true, url: stored.url, username: stored.username });
+                }
                 if (request.method !== 'POST') {
-                    response.writeHead(405, { allow: 'POST' });
+                    response.writeHead(405, { allow: 'GET, POST' });
                     response.end();
                     return;
                 }
                 if (!sameOrigin(request))
                     return sendJson(response, 403, { error: 'untrusted origin' });
                 try {
-                    const body = await readJsonBody(request);
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const url = typeof body.url === 'string' ? body.url : '';
                     const username = typeof body.username === 'string' ? body.username : '';
-                    const password = typeof body.password === 'string' ? body.password : '';
+                    const typed = typeof body.password === 'string' ? body.password : '';
+                    if (body.action === 'forget') {
+                        clearWebdavSecret();
+                        return sendJson(response, 200, { ok: true });
+                    }
+                    if (body.action === 'remember') {
+                        if (typed === '' || url === '')
+                            return sendJson(response, 400, { error: 'nothing to remember' });
+                        writeWebdavSecret({ url, username, password: typed });
+                        return sendJson(response, 200, { ok: true });
+                    }
+                    // An empty field falls back to the remembered password, but only for
+                    // the exact address and user it was saved for.
+                    const password = typed !== '' ? typed : (username !== '' ? webdavSecretFor(url, username) ?? '' : '');
                     if (body.action === 'backup') {
                         await uploadWebdav(url, username, password, createProfileBackup(config.profile, activeProfileDir));
+                        if (body.remember === true && typed !== '')
+                            writeWebdavSecret({ url, username, password: typed });
                         sendJson(response, 200, { ok: true });
                     }
                     else if (body.action === 'restore') {
@@ -3026,7 +4151,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // posts it to /dsh-market/restore, where downloadWebdav's strict
                         // validation guarantees the fetch result is never blindly echoed
                         // (review #63).
-                        sendJson(response, 200, { ok: true, backup: await downloadWebdav(url, username, password) });
+                        const backup = await downloadWebdav(url, username, password);
+                        if (body.remember === true && typed !== '')
+                            writeWebdavSecret({ url, username, password: typed });
+                        sendJson(response, 200, { ok: true, backup });
                     }
                     else
                         sendJson(response, 400, { error: 'invalid WebDAV action' });
@@ -3061,7 +4189,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(new GistError('Gist operation timed out', 'timeout')), 25_000);
                 try {
-                    const body = await readJsonBody(request);
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const { token, source } = await resolveGistTokenSource(body.token);
                     if (body.action === 'export') {
                         const gistIdInput = typeof body.gistId === 'string' ? body.gistId.trim() : '';
@@ -3105,6 +4236,137 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         }),
         registerRoute({
             kind: 'exact',
+            // The card behind one `/find-plugin` row: the chat keeps only the
+            // command's text, the structured picks live here under its command id.
+            path: '/dsh-market/find-plugin/result',
+            handler: async (request, response) => {
+                if (request.method !== 'GET') {
+                    response.writeHead(405, { allow: 'GET' });
+                    response.end();
+                    return;
+                }
+                const params = new URL(request.url ?? '', 'http://x').searchParams;
+                const id = params.get('id') ?? '';
+                const session = params.get('session') ?? '';
+                const result = id !== '' ? resultFor(id) : session !== '' ? resultFor(`session:${session}`) : undefined;
+                if (result === undefined)
+                    sendJson(response, 404, { error: 'unknown result' });
+                else
+                    sendJson(response, 200, { result });
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            // The market page's AI search: the user's default model picks from the catalog.
+            path: '/dsh-market/ai-search',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                const read = await readAdmittedJsonBody(request, response, { invalidAsNull: true });
+                if (!read.ok)
+                    return;
+                const body = read.value;
+                const query = typeof body?.query === 'string' ? body.query.slice(0, 500) : '';
+                if (query.trim() === '') {
+                    sendJson(response, 400, { code: 'empty', error: '请先描述你想要什么样的插件。 / Describe the plugin you want first.' });
+                    return;
+                }
+                try {
+                    sendJson(response, 200, { result: await aiSearch(query, () => loadRegistry()) });
+                }
+                catch (error) {
+                    if (error instanceof FindPluginError) {
+                        sendJson(response, error.code === 'no-model' ? 409 : 502, { code: error.code, error: error.message });
+                        return;
+                    }
+                    sendJson(response, 500, { code: 'model-failed', error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            // The user's say-so for AI search and /find-plugin to read their
+            // installed and favorited plugins. GET reads it, POST {on} sets it.
+            path: '/dsh-market/ai-use-my-plugins',
+            handler: async (request, response) => {
+                if (request.method === 'GET') {
+                    sendJson(response, 200, { on: usesMyPlugins() });
+                    return;
+                }
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'GET, POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                const read = await readAdmittedJsonBody(request, response, { invalidAsNull: true });
+                if (!read.ok)
+                    return;
+                const body = read.value;
+                if (typeof body?.on !== 'boolean') {
+                    sendJson(response, 400, { error: 'on must be true or false' });
+                    return;
+                }
+                try {
+                    setUsesMyPlugins(body.on);
+                    sendJson(response, 200, { on: body.on });
+                }
+                catch (error) {
+                    sendJson(response, 500, { error: `没能保存这个设置（${error instanceof Error ? error.message : String(error)}）。请重试。 / Could not save this setting. Try again.` });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            // "Recommend for me": the user's installed and favorited plugins, judged
+            // by their default model. Only on a click (it reads both lists and spends
+            // the user's tokens); nothing here runs by itself.
+            path: '/dsh-market/ai-recommend',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                const read = await readAdmittedJsonBody(request, response, { allowEmpty: true, invalidAsNull: true });
+                if (!read.ok)
+                    return;
+                const body = read.value;
+                const exclude = Array.isArray(body?.exclude) ? body.exclude.filter((name) => typeof name === 'string').slice(0, 200) : [];
+                try {
+                    const result = await aiRecommend({
+                        installed: Object.keys(readInstalled(config.profile, activeProfileDir)),
+                        favorites: readMarketState(activeProfileDir).favorites ?? [],
+                        exclude,
+                        preferZh: body?.lang !== 'en' && body?.lang !== 'ja',
+                    }, () => loadRegistry());
+                    sendJson(response, 200, { result });
+                }
+                catch (error) {
+                    if (error instanceof FindPluginError) {
+                        sendJson(response, error.code === 'no-model' || error.code === 'no-seeds' ? 409 : 502, { code: error.code, error: error.message });
+                        return;
+                    }
+                    sendJson(response, 500, { code: 'model-failed', error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
             path: '/dsh-market/registry',
             handler: async (request, response) => {
                 if (request.method !== 'GET') {
@@ -3114,11 +4376,54 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     try {
-                        const registry = await loadRegistry();
-                        sendJson(response, 200, {
-                            registry,
-                            hostVersion: dshHostInfo()?.version ?? null,
-                        });
+                        const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+                        const pageText = query.get('page');
+                        const sendCatalog = (registry, paging) => {
+                            const policy = clientPolicy();
+                            sendJson(response, 200, {
+                                registry, hostVersion: dshHostInfo()?.version ?? null,
+                                ...(Object.keys(policy).length > 0 ? { policy } : {}),
+                                ...paging,
+                            });
+                        };
+                        if (pageText === null && request.headers['x-dsh-catalog-paging'] !== '1') {
+                            sendCatalog(discoveryCatalog(await loadRegistry()).response);
+                            return;
+                        }
+                        if (pageText !== null && !/^\d{1,6}$/.test(pageText)) {
+                            sendJson(response, 400, { error: 'Invalid catalog page' });
+                            return;
+                        }
+                        const page = Number(pageText ?? 0);
+                        const now = Date.now();
+                        let snapshot = query.get('snapshot');
+                        let registry;
+                        if (page === 0 && snapshot === null) {
+                            registry = discoveryCatalog(await loadRegistry()).response;
+                            snapshot = [...catalogSnapshots].find(([, saved]) => saved.registry === registry)?.[0] ?? randomUUID();
+                        }
+                        else {
+                            const saved = catalogSnapshots.get(snapshot ?? '');
+                            if (snapshot === null || saved === undefined || saved.expiresAt <= now) {
+                                sendJson(response, 409, { error: 'The catalog changed while loading. Please retry.' });
+                                return;
+                            }
+                            registry = saved.registry;
+                        }
+                        const pages = Math.max(1, Math.ceil(registry.plugins.length / CATALOG_PAGE_SIZE));
+                        if (page >= pages) {
+                            sendJson(response, 400, { error: 'Invalid catalog page' });
+                            return;
+                        }
+                        if (pages > 1) {
+                            // Keep two generations for overlapping opens; active reads renew their idle limit.
+                            catalogSnapshots.delete(snapshot);
+                            catalogSnapshots.set(snapshot, { registry, expiresAt: Date.now() + CATALOG_SNAPSHOT_TTL_MS });
+                            if (catalogSnapshots.size > 2)
+                                catalogSnapshots.delete(catalogSnapshots.keys().next().value);
+                        }
+                        const start = page * CATALOG_PAGE_SIZE;
+                        sendCatalog({ ...registry, plugins: registry.plugins.slice(start, start + CATALOG_PAGE_SIZE) }, { snapshot, page, pages });
                     }
                     catch (error) {
                         // Say what went wrong. The market used to substitute a bundled
@@ -3126,7 +4431,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // reachable one with fewer plugins in it.
                         const message = error instanceof Error ? error.message : String(error);
                         logEvent('warn', 'registry', `catalog fetch failed: ${message}`);
-                        sendJson(response, 502, { error: message });
+                        sendJson(response, 502, {
+                            error: message,
+                            // Which source said what, so the page can name the one to fix.
+                            ...(error instanceof CatalogLoadError ? { sources: error.sources } : {}),
+                        });
                     }
                 }
                 catch (error) {
@@ -3182,7 +4491,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 let body;
                 try {
-                    body = await readJsonBody(request, 32 * 1024);
+                    const read = await readAdmittedJsonBody(request, response, { maxBytes: 32 * 1024 });
+                    if (!read.ok)
+                        return;
+                    body = read.value;
                 }
                 catch (error) {
                     sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -3202,31 +4514,65 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     sendJson(response, 400, { error: 'entries must be GitHub catalog URLs; at most 64 packages and entries per batch' });
                     return;
                 }
-                const packages = [...new Set(requested)];
+                const packages = new Set(requested);
+                const urls = new Set(requestedEntries);
+                const versions = discoveryHints(body.versions, packages, isExactReleaseVersion);
+                const revisions = discoveryHints(body.githubRevisions, urls, (hint) => typeof hint === 'string' && hint.length === 64 && /^[a-f0-9]+$/.test(hint));
+                if (versions === null || revisions === null) {
+                    sendJson(response, 400, { error: 'versions and githubRevisions must match entries in the current batch' });
+                    return;
+                }
                 try {
-                    const urls = new Set(requestedEntries);
-                    const entries = urls.size === 0 ? [] : (await loadRegistry()).plugins.filter(entry => urls.has(entry.url) && (entry.npm == null || entry.npm === ''));
-                    if (new Set(entries.map(entry => entry.url)).size !== urls.size) {
-                        sendJson(response, 400, { error: 'entries must name GitHub-only plugins in the current catalog' });
-                        return;
-                    }
                     const host = dshHostInfo();
                     const hostVersion = host?.version ?? null;
                     const hostPackages = corePackageNames(host?.directory ?? null);
-                    const catalogFacts = Object.fromEntries(entries.flatMap(entry => {
-                        const facts = catalogReleaseManifest(entry);
-                        return facts === null ? [] : [[entry.url, facts]];
-                    }));
-                    const [npmFacts, githubFacts] = await Promise.all([
-                        discoveryManifests.lookup(packages, routesFor(region).npmRegistry),
-                        githubDiscoveryManifests.lookupGitHub(entries.filter(entry => catalogFacts[entry.url] === undefined)),
+                    const npmRegistry = routesFor(region).npmRegistry;
+                    const githubVerdicts = async () => {
+                        if (urls.size === 0)
+                            return {};
+                        const unavailable = deriveHostCompatibility(null, hostVersion, hostPackages);
+                        const catalog = await loadRegistry().then(discoveryCatalog).catch(() => null);
+                        if (catalog === null) {
+                            return Object.fromEntries([...urls].map(url => [url, { ...unavailable, retryAfterMs: DISCOVERY_RETRY_MS }]));
+                        }
+                        const results = {};
+                        const fetchEntries = [];
+                        for (const url of urls) {
+                            const match = catalog.revisions.get(url);
+                            const expected = revisions.get(url);
+                            if (match === undefined || (expected !== undefined && expected !== match.revision)) {
+                                results[url] = { ...unavailable, catalogChanged: true };
+                                continue;
+                            }
+                            const facts = catalogReleaseManifest(match.entry);
+                            if (facts === null)
+                                fetchEntries.push(match.entry);
+                            else
+                                results[url] = deriveHostCompatibility(facts, hostVersion, hostPackages);
+                        }
+                        if (fetchEntries.length === 0)
+                            return results;
+                        const factsByUrl = await githubDiscoveryManifests.lookupGitHub(fetchEntries);
+                        for (const entry of fetchEntries) {
+                            const facts = factsByUrl[entry.url] ?? null;
+                            results[entry.url] = facts === null ? { ...unavailable,
+                                retryAfterMs: githubDiscoveryManifests.githubRetryAfterMs(entry) || DISCOVERY_RETRY_MS,
+                            } : deriveHostCompatibility(facts, hostVersion, hostPackages);
+                        }
+                        return results;
+                    };
+                    const [npmFacts, githubPlugins] = await Promise.all([
+                        discoveryManifests.lookup([...packages], npmRegistry, { versions }),
+                        githubVerdicts(),
                     ]);
-                    const facts = { ...npmFacts, ...githubFacts, ...catalogFacts };
-                    const plugins = Object.fromEntries([...packages, ...urls].map(name => [
-                        name,
-                        deriveHostCompatibility(facts[name] ?? null, hostVersion, hostPackages),
-                    ]));
-                    sendJson(response, 200, { hostVersion, plugins });
+                    const npmPlugins = Object.fromEntries([...packages].map(name => {
+                        const facts = npmFacts[name] ?? null;
+                        const verdict = deriveHostCompatibility(facts, hostVersion, hostPackages);
+                        return [name, facts === null ? { ...verdict,
+                                retryAfterMs: discoveryManifests.npmRetryAfterMs(name, npmRegistry, versions.get(name)) || DISCOVERY_RETRY_MS,
+                            } : verdict];
+                    }));
+                    sendJson(response, 200, { hostVersion, plugins: { ...npmPlugins, ...githubPlugins } });
                 }
                 catch (error) {
                     sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
@@ -3247,11 +4593,23 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const npmName = typeof body.npmName === 'string' ? body.npmName : '';
                     const upgradeOnly = body.upgradeOnly === true;
                     if (!NPM_NAME_RE.test(npmName)) {
                         sendJson(response, 400, { error: 'invalid npm package name' });
+                        return;
+                    }
+                    const policy = getPolicy();
+                    if (policy.allow !== null && policy.allow.length === 0) {
+                        sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
+                        return;
+                    }
+                    if (policy.deny.length > 0 && !entryAllowed({ name: npmName, npm: npmName }, null, policy.deny)) {
+                        sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
                         return;
                     }
                     // Curated-catalog membership is required, not a courtesy: without it
@@ -3259,8 +4617,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     // whatever can reach the host, and the market only ever searches for
                     // a plugin it is showing the user anyway.
                     const registry = await loadRegistry();
-                    if (!registry.plugins.some(plugin => plugin.npm === npmName)) {
+                    const entry = registry.plugins.find(plugin => plugin.npm === npmName);
+                    if (entry === undefined) {
+                        if ((policy.allow !== null || policy.deny.length > 0) && !entryAllowed({ name: npmName, npm: npmName }, policy.allow, policy.deny)) {
+                            sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
+                            return;
+                        }
                         sendJson(response, 400, { error: 'package is not in the curated registry' });
+                        return;
+                    }
+                    if (!entryAllowed(entry, policy.allow, policy.deny)) {
+                        sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
                         return;
                     }
                     const host = dshHostInfo();
@@ -3282,7 +4649,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     // be an enabled button that answers 409 (#1161).
                     const stableOnly = upgradeOnly && config.desktopHost === true && !SELF_NAMES.has(npmName)
                         && isStableReleaseVersion(currentVersion);
-                    const compatibleVersion = await findCompatibleVersion(npmName, host.version, corePackageNames(host.directory ?? null), routesFor(region).npmRegistry, undefined, currentVersion, stableOnly);
+                    const orgPin = pinnedVersion(npmName, policy) ?? null;
+                    const compatibleVersion = await findCompatibleVersion(npmName, host.version, corePackageNames(host.directory ?? null), routesFor(region).npmRegistry, undefined, currentVersion, stableOnly, orgPin, orgPin);
                     // A compatible version is only advice until the release-age gate
                     // agrees: the dialog says "update to X", and clicking that used to
                     // dead-end on a 409 the log never mentioned. Answer both questions
@@ -3337,6 +4705,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // every other package's manifest.
                 const dependencyOwners = readDependencyOwners(config.profile, Object.keys(installed), activeProfileDir);
                 const installedManifests = new Map(Object.keys(installed).map(packageName => [packageName, readInstalledManifest(config.profile, packageName, activeProfileDir)]));
+                // Display-only fallback for packages absent from the catalog (#1147).
+                // Reuse these manifests; never use their metadata to infer a source.
+                const descriptions = {};
+                for (const [name, manifest] of installedManifests) {
+                    const description = typeof manifest === 'object' && manifest !== null
+                        ? manifest.description
+                        : undefined;
+                    if (typeof description === 'string' && description.trim() !== '')
+                        descriptions[name] = description.trim();
+                }
                 const declaresDshSurface = (packageName) => {
                     const manifest = installedManifests.get(packageName);
                     return typeof manifest === 'object' && manifest !== null
@@ -3347,16 +4725,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // by removing it from that list, and nothing the market recorded
                 // says so (#696). Reported as off, unless it is live right now — a
                 // hot mount from this session still runs until the next restart.
-                const composedBundles = new Set(readProfileBundles(activeProfileDir));
-                const unbundled = Object.keys(installed).filter(name => {
-                    if (INBOX_BUNDLES.has(name) || composedBundles.has(name) || live.has(name))
-                        return false;
-                    const manifest = installedManifests.get(name);
-                    // A bundle whose own patch is empty loads nothing either way, so
-                    // its absence from the list says nothing about a switch (#813).
-                    return typeof manifest === 'object' && manifest !== null && manifest.dsh?.bundle !== undefined
-                        && !bundlePatchIsEmpty(join(activeProfileDir, 'node_modules', name));
-                });
+                const unbundled = unbundledPackages(Object.keys(installed), installedManifests, live);
                 for (const name of Object.keys(installed)) {
                     const manifest = installedManifests.get(name);
                     const result = activationAfterReplace(verifyActivation(config.profile, name, live, activeProfileDir, disabled.has(name) || patchFlags.disabled.includes(name) || unbundled.includes(name), undefined, isDeclaredLibraryDsh(manifest?.dsh) && loaderEntryObserved(name), loaderNeverStarted(name)), replacedWhileLive.has(name));
@@ -3411,16 +4780,22 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 sendJson(response, 200, {
                     profile: config.profile,
                     installed,
+                    descriptions,
                     repoIdentities,
                     repoHints,
                     present,
                     activation,
                     diagnostics,
-                    live: listHotMounts(),
+                    live: listLiveHotMounts(),
                     disabled: [...disabled],
                     groups,
                     groupOrder,
                     notes: readMarketState(activeProfileDir).notes ?? {},
+                    // When this market installed/updated each package (#1142). Read
+                    // from disk like `notes`, not from the boot-time snapshot: an
+                    // install in this session must show its date on the very refresh
+                    // that follows it.
+                    installTimes: readMarketState(activeProfileDir).installTimes ?? {},
                     favorites: readMarketState(activeProfileDir).favorites ?? [],
                     blocked: readMarketState(activeProfileDir).blocked ?? [],
                     updateExempt: readMarketState(activeProfileDir).updateExempt ?? [],
@@ -3513,7 +4888,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 let backup = null;
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         if (body === null || typeof body !== 'object') {
                             sendJson(response, 400, { error: 'JSON body is required / 需要 JSON body' });
                             return;
@@ -3610,7 +4988,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 try {
                     // save carries the FULL community order + disabled list, which can
                     // exceed the 4KiB default (CJK names are 3 bytes/char).
-                    const body = (await readJsonBody(request, 256 * 1024));
+                    const read = await readAdmittedJsonBody(request, response, { maxBytes: 256 * 1024 });
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     if (body === null || typeof body !== 'object') {
                         sendJson(response, 400, { error: 'JSON body is required / 需要 JSON body' });
                         return;
@@ -3704,7 +5085,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         if (body === null || typeof body !== 'object' || typeof body.snapshot !== 'string' || body.snapshot === '') {
                             sendJson(response, 400, { error: 'snapshot id is required / 需要快照 id' });
                             return;
@@ -3759,7 +5143,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         if (body === null || typeof body !== 'object' || typeof body.name !== 'string' || body.name === '') {
                             sendJson(response, 400, { error: 'backup name is required / 需要备份文件名' });
                             return;
@@ -3796,7 +5183,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         if (body === null || typeof body !== 'object' || typeof body.snapshot !== 'string' || body.snapshot === '') {
                             sendJson(response, 400, { error: 'snapshot id is required / 需要快照 id' });
                             return;
@@ -3832,7 +5222,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const name = typeof body.name === 'string' ? body.name : '';
                     const installed = readInstalled(config.profile, activeProfileDir);
                     const themeNames = await themes.installedThemeNames();
@@ -3841,9 +5234,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         return;
                     }
                     pendingRollbacks.clear();
-                    const activated = await themes.activateTheme(name);
+                    const { ok: activated, reason } = await themes.activateTheme(name);
                     logEvent(activated ? 'info' : 'error', 'use-skin', `${name}: ${activated ? 'active' : 'failed'}`);
-                    sendJson(response, activated ? 200 : 502, { ok: activated, live: listHotMounts() });
+                    sendJson(response, activated ? 200 : 502, {
+                        ok: activated, live: listLiveHotMounts(), ...(reason === undefined ? {} : { error: reason }),
+                    });
                 }
                 catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
@@ -3867,7 +5262,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body.name === 'string' ? body.name : '';
                         const enabled = body.enabled === true;
                         if (name === 'dsh-market' || name === 'dshmarket') {
@@ -3911,37 +5309,30 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             }
                         }
                         pendingRollbacks.clear();
-                        let ok;
-                        let reason;
-                        if (enabled && (await themes.installedThemeNames()).has(name)) {
+                        let themeFailure;
+                        const layers = enabled && (await themes.installedThemeNames()).has(name)
                             // Theme exclusivity stays a Themes-page concern: enabling a theme
                             // deactivates the previously active one, so only the last-enabled
                             // theme is live (same semantics as use-skin).
-                            ok = await themes.activateTheme(name);
-                            if (!ok)
-                                reason = 'theme activation failed — restart required / 主题启用失败，需要重启';
-                        }
-                        else {
-                            const result = await setPluginEnabled(name, enabled);
-                            ok = result.ok;
-                            reason = result.reason;
-                        }
-                        const layers = await switchPluginLayers(name, enabled, ok, reason);
-                        ok = layers.ok;
-                        reason = layers.reason;
-                        const { patchRows, userRows, patchWrite, carrierRows, isCarrier, bundleSwitch } = layers;
+                            ? await switchPluginLayers(name, enabled, async (keepOff) => {
+                                const { ok, reason } = await themes.activateTheme(name, keepOff);
+                                themeFailure = reason;
+                                return { ok, reason: reason ?? (ok ? undefined : 'theme activation failed — restart required / 主题启用失败，需要重启') };
+                            })
+                            : await switchPluginLayers(name, enabled);
+                        const { ok, reason } = layers;
+                        const { patchRows, patchWrite, carrierRows, isCarrier, bundleSwitch } = layers;
                         // Activation reads the post-write truth: the switch state OR the
                         // patch layer, so a disabled plugin never reports "restart to
                         // apply".
-                        const patchNow = readUserPatchState(userPatchPath);
-                        // Read from userRows, like the listing (#876): a disabled opt-in row is
-                        // the bundle's own default and does not make the package off.
-                        const offNow = disabled.has(name) || userRows.some(id => patchNow.disables.includes(id));
+                        const patchNow = readUserPatchState(userPatchPath, id => composedRowName(host, id));
+                        const offNow = disabled.has(name) || packagePatchFlags(host, activeProfileDir, [name], patchNow).disabled.includes(name);
                         // When the live composition does not match the requested state
                         // (enable failed to hot-mount / disable left the fiber up), the
                         // change lands on the next boot via the patch layer + state.json —
                         // the client reuses the market's pending-restart banner for it.
-                        const liveAfter = liveNames().has(name);
+                        const liveNow = liveNames();
+                        const liveAfter = liveNow.has(name);
                         // A carrier toggle moves the bundle in/out of dsh.profile.bundles,
                         // which only takes effect on the next composition — always a restart.
                         // Non-carrier plugins keep the live-mount based decision.
@@ -3952,24 +5343,29 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // module-scope version marker). Enabling cannot make it current;
                         // only a restart can.
                         const staleModule = enabled && replacedWhileLive.has(name);
-                        const restart = isCarrier || staleModule ? true : enabled ? !liveAfter : liveAfter;
+                        const observed = activationAfterReplace(verifyActivation(config.profile, name, liveNow, activeProfileDir, offNow, undefined, loaderEntryObserved(name)), replacedWhileLive.has(name));
+                        const reported = themeFailure !== undefined
+                            ? { ...observed, state: 'failed', hot: false, reasons: [themeFailure] }
+                            : layers.replayPending === true && observed.state === 'live'
+                                ? { ...observed, state: 'restart', hot: false, reasons: reason === undefined ? observed.reasons : [reason] }
+                                : observed;
+                        const restart = !layers.unchanged && !(enabled && reported.state === 'failed')
+                            && (isCarrier || staleModule || layers.replayPending === true || (enabled ? !liveAfter : liveAfter));
                         // A client-part plugin's UI is in the page already — toggling it
                         // needs a browser refresh to show the change (same signal the
                         // install flow uses for the hot banner).
-                        const refresh = packageHasClientPart(activeProfileDir, name);
+                        const refresh = !layers.unchanged && packageHasClientPart(activeProfileDir, name);
                         sendJson(response, ok ? 200 : 502, {
                             ok,
                             name,
                             enabled,
                             disabled: [...disabled],
-                            live: listHotMounts(),
+                            live: listLiveHotMounts(),
                             // The same verdict the listing gives (#685): the reply used the
                             // loader inventory alone and said `live` for a plugin serving
                             // its old build, while a refresh of the listing — which applies
                             // activationAfterReplace — said `restart`. One moment, one story.
-                            activation: {
-                                [name]: activationAfterReplace(verifyActivation(config.profile, name, liveNames(), activeProfileDir, offNow, undefined, loaderEntryObserved(name)), replacedWhileLive.has(name)),
-                            },
+                            activation: { [name]: reported },
                             reason,
                             patchRows,
                             patchWrite: patchWrite ?? { ok: true, reason: null },
@@ -4002,7 +5398,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'write', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body?.name === 'string' ? body.name : '';
                         if (name === '') {
                             sendJson(response, 400, { error: 'name is required / 需要 name' });
@@ -4027,6 +5426,245 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
             },
         }),
+        /**
+         * The catalogs list in Settings: what is configured and how each source
+         * answered the last read. Never carries a header, a token or a query string.
+         */
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/catalogs',
+            handler: async (request, response) => {
+                if (request.method !== 'GET') {
+                    response.writeHead(405, { allow: 'GET' });
+                    response.end();
+                    return;
+                }
+                try {
+                    const config = catalogConfig();
+                    let sources = [];
+                    if (config.active) {
+                        // Reading also refreshes each source's status; a total failure
+                        // still carries the per-source answers.
+                        sources = await loadRegistry().then(registry => registry.sources ?? [], (error) => (error instanceof CatalogLoadError ? error.sources : []));
+                    }
+                    sendJson(response, 200, {
+                        sources,
+                        publicCatalog: { enabled: config.publicEnabled, locked: config.policy.publicCatalog === false },
+                        userCatalogsAllowed: config.policy.userCatalogs,
+                        limit: MAX_USER_CATALOGS,
+                        problems: config.policy.problems,
+                    });
+                }
+                catch (error) {
+                    sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        /**
+         * Add a catalog of the user's own: one URL or absolute file path, read
+         * once to prove it is a catalog, then saved. Refused wholesale while the
+         * organization's policy says users may not add catalogs.
+         */
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/catalogs/add',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                try {
+                    await withMutationQueued(async () => {
+                        if (!getPolicy().userCatalogs) {
+                            sendJson(response, 403, { ok: false, code: 'locked', error: '你的组织不允许添加目录 / your organization does not allow adding catalogs' });
+                            return;
+                        }
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
+                        const parsed = parseCatalogInput(typeof body?.source === 'string' ? body.source : '');
+                        if ('error' in parsed) {
+                            sendJson(response, 400, { ok: false, code: parsed.error, error: `invalid catalog address (${parsed.error}) / 目录地址不对` });
+                            return;
+                        }
+                        const state = readMarketState(activeProfileDir);
+                        const saved = [...(state.userCatalogs ?? [])];
+                        const id = userCatalogId(parsed);
+                        if (saved.some(entry => entry.id === id) || catalogConfig().extras.some(source => source.id === id)) {
+                            sendJson(response, 409, { ok: false, code: 'duplicate', error: 'this catalog is already added / 这个目录已经添加过了' });
+                            return;
+                        }
+                        if (saved.length >= MAX_USER_CATALOGS) {
+                            sendJson(response, 400, { ok: false, code: 'limit', limit: MAX_USER_CATALOGS, error: `at most ${String(MAX_USER_CATALOGS)} catalogs / 最多添加 ${String(MAX_USER_CATALOGS)} 个目录` });
+                            return;
+                        }
+                        // Read it once before keeping it: what is saved is known to work.
+                        const probe = await probeCatalog(parsed);
+                        if (probe.registry === null) {
+                            sendJson(response, 400, { ok: false, code: 'unreadable', source: probe.info.error, error: `could not read the catalog (${probe.info.error?.code ?? 'unknown'}) / 读不了这个目录` });
+                            return;
+                        }
+                        writeMarketState(activeProfileDir, { ...readMarketState(activeProfileDir), userCatalogs: [...saved, { id, ...parsed }] });
+                        refreshMarketState();
+                        forgetCatalog();
+                        invalidateUpdates();
+                        logEvent('info', 'catalog', `added catalog ${id} (${probe.info.where}), ${String(probe.info.count)} plugins`);
+                        sendJson(response, 200, { ok: true, id, count: probe.info.count, label: probe.info.label });
+                    });
+                }
+                catch (error) {
+                    sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        /**
+         * Import an offline bundle: the request body IS the archive. It is
+         * unpacked under the market's own directory with strict rules (see
+         * offline.ts), read once as a catalog, and only then saved as one of the
+         * user's catalogs.
+         */
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/offline/import',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                try {
+                    await withMutationQueued(async () => {
+                        if (!getPolicy().userCatalogs) {
+                            sendJson(response, 403, { ok: false, code: 'locked', error: '你的组织不允许添加目录 / your organization does not allow adding catalogs' });
+                            return;
+                        }
+                        let archive;
+                        try {
+                            const read = await readAdmittedRawBody(request, response, MAX_BUNDLE_BYTES, {
+                                stallTimeoutMs: DEFAULT_BODY_STALL_TIMEOUT_MS,
+                                totalTimeoutMs: LARGE_BODY_TOTAL_TIMEOUT_MS,
+                            });
+                            if (!read.ok)
+                                return;
+                            archive = read.value;
+                        }
+                        catch (error) {
+                            if (error instanceof RequestBodyTooLargeError) {
+                                sendJson(response, 413, { ok: false, code: 'too-big', error: 'the bundle is too large / 离线包太大' }, { connection: 'close' });
+                                return;
+                            }
+                            sendJson(response, 400, { ok: false, error: error instanceof Error ? error.message : 'failed to read bundle' });
+                            return;
+                        }
+                        let extracted;
+                        try {
+                            extracted = extractBundle(archive);
+                        }
+                        catch (error) {
+                            const refused = error instanceof BundleError ? error : null;
+                            logEvent('warn', 'offline', `bundle refused: ${refused === null ? String(error) : `${refused.code} ${refused.detail}`}`);
+                            sendJson(response, 400, { ok: false, code: refused?.code ?? 'not-archive', detail: refused?.detail ?? '', error: 'not a usable offline bundle / 这不是可用的离线包' });
+                            return;
+                        }
+                        const entry = { file: extracted.catalogFile };
+                        const probe = await probeCatalog(entry);
+                        if (probe.registry === null) {
+                            rmSync(extracted.dir, { recursive: true, force: true });
+                            sendJson(response, 400, { ok: false, code: 'unreadable', source: probe.info.error, error: 'the bundle has no readable catalog / 离线包里的目录读不了' });
+                            return;
+                        }
+                        const state = readMarketState(activeProfileDir);
+                        const id = userCatalogId(entry);
+                        // A newer pack of the same catalog replaces the older import. The id
+                        // follows the content, so without this the old copy keeps winning
+                        // ("first source wins") and the new version never shows (#1295).
+                        // "Same catalog" means an earlier OFFLINE import with the same label.
+                        const labelKey = JSON.stringify(probe.info.label ?? null);
+                        const replaced = [];
+                        for (const item of state.userCatalogs ?? []) {
+                            if (item.id === id || item.file === undefined || !isInsideOfflineRoot(item.file))
+                                continue;
+                            const older = await probeCatalog({ file: item.file });
+                            if (older.registry !== null && labelKey !== 'null' && JSON.stringify(older.info.label ?? null) === labelKey) {
+                                replaced.push({ id: item.id, file: item.file });
+                            }
+                        }
+                        const saved = (state.userCatalogs ?? []).filter(item => item.id !== id && !replaced.some(old => old.id === item.id));
+                        if (saved.length >= MAX_USER_CATALOGS) {
+                            rmSync(extracted.dir, { recursive: true, force: true });
+                            sendJson(response, 400, { ok: false, code: 'limit', limit: MAX_USER_CATALOGS, error: `at most ${String(MAX_USER_CATALOGS)} catalogs / 最多添加 ${String(MAX_USER_CATALOGS)} 个目录` });
+                            return;
+                        }
+                        writeMarketState(activeProfileDir, { ...state, userCatalogs: [...saved, { id, ...entry }] });
+                        for (const old of replaced)
+                            rmSync(dirname(old.file), { recursive: true, force: true });
+                        refreshMarketState();
+                        forgetCatalog();
+                        invalidateUpdates();
+                        logEvent('info', 'offline', `imported bundle ${extracted.id}: ${String(probe.info.count)} plugins, ${String(extracted.files)} files${replaced.length > 0 ? `, replaced ${String(replaced.length)} older import(s)` : ''}`);
+                        sendJson(response, 200, { ok: true, id, count: probe.info.count, label: probe.info.label, replaced: replaced.length });
+                    });
+                }
+                catch (error) {
+                    sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/catalogs/remove',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                try {
+                    await withMutationQueued(async () => {
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
+                        const id = typeof body?.id === 'string' ? body.id : '';
+                        const state = readMarketState(activeProfileDir);
+                        const saved = state.userCatalogs ?? [];
+                        // A catalog the organization set is not the user's to remove.
+                        if (!saved.some(entry => entry.id === id)) {
+                            sendJson(response, 404, { ok: false, error: 'no such catalog / 没有这个目录' });
+                            return;
+                        }
+                        const gone = saved.find(entry => entry.id === id);
+                        writeMarketState(activeProfileDir, { ...state, userCatalogs: saved.filter(entry => entry.id !== id) });
+                        // An imported bundle is the market's own copy: removing the catalog removes its files.
+                        if (gone?.file !== undefined && isInsideOfflineRoot(gone.file)) {
+                            rmSync(dirname(gone.file), { recursive: true, force: true });
+                        }
+                        refreshMarketState();
+                        forgetCatalog();
+                        invalidateUpdates();
+                        logEvent('info', 'catalog', `removed catalog ${id}`);
+                        sendJson(response, 200, { ok: true });
+                    });
+                }
+                catch (error) {
+                    sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
         registerRoute({
             kind: 'exact',
             path: '/dsh-market/favorite',
@@ -4042,7 +5680,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationQueued(async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const url = typeof body?.url === 'string' ? body.url.trim() : '';
                         if (url === '' || (!url.startsWith('http://') && !url.startsWith('https://'))) {
                             sendJson(response, 400, { error: 'url is required / 需要有效的 http(s) url' });
@@ -4058,6 +5699,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             }
                             if (favorites.length >= MAX_FAVORITES) {
                                 sendJson(response, 400, {
+                                    code: 'FAVORITES_LIMIT_REACHED',
+                                    limit: MAX_FAVORITES,
                                     error: `favorites limit reached (${String(MAX_FAVORITES)}) / 收藏已达上限（${String(MAX_FAVORITES)}）`,
                                 });
                                 return;
@@ -4097,7 +5740,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationQueued(async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body?.name === 'string' ? body.name.trim() : '';
                         if (name === '' || name.length > MAX_BLOCKED_NAME) {
                             sendJson(response, 400, { error: 'name is required / 需要 name' });
@@ -4152,7 +5798,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationQueued(async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body?.name === 'string' ? body.name.trim() : '';
                         if (name === '' || name.length > MAX_BLOCKED_NAME) {
                             sendJson(response, 400, { error: 'name is required / 需要 name' });
@@ -4205,7 +5854,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationQueued(async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body?.name === 'string' ? body.name.trim() : '';
                         if (name === '' || name.length > MAX_BLOCKED_NAME) {
                             sendJson(response, 400, { error: 'name is required / 需要 name' });
@@ -4265,7 +5917,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const action = typeof body.action === 'string' ? body.action : '';
                     const known = action === 'create' || action === 'rename' || action === 'delete'
                         || action === 'set-members' || action === 'toggle';
@@ -4273,83 +5928,137 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         sendJson(response, 400, { ok: false, error: 'unknown group action' });
                         return;
                     }
-                    const installed = new Set(Object.keys(readInstalled(config.profile, activeProfileDir)));
-                    // Theme members follow the global one-active-theme rule: a group
-                    // holds at most one, and enabling one deactivates every other.
-                    const themeNames = await themes.installedThemeNames();
-                    let ok = true;
-                    let error;
-                    let restartMembers = [];
-                    let refreshMembers = [];
+                    const applyAction = async () => {
+                        const installed = new Set(Object.keys(readInstalled(config.profile, activeProfileDir)));
+                        // Theme members follow the global one-active-theme rule: a group
+                        // holds at most one, and enabling one deactivates every other.
+                        const themeNames = await themes.installedThemeNames();
+                        let ok = true;
+                        let error;
+                        let appliedSome = false;
+                        let restartMembers = [];
+                        let refreshMembers = [];
+                        if (action === 'toggle') {
+                            const name = typeof body.name === 'string' ? body.name : '';
+                            const enabled = body.enabled === true;
+                            if (groups[name] === undefined) {
+                                sendJson(response, 400, { ok: false, error: 'group not found / 分组不存在' });
+                                return;
+                            }
+                            pendingRollbacks.clear();
+                            // Batch toggle: on = every installed member enabled, off = every
+                            // member disabled. Each member keeps its own persisted flag, so
+                            // later individual toggles still work (the group switch itself is
+                            // derived state and never stored).
+                            const failures = [];
+                            let failureReason;
+                            const replayDeadline = Date.now() + (config.hostReplayWaitMs ?? PROFILE_HMR_REPLAY_WAIT_MS);
+                            for (const member of groups[name]) {
+                                if (!installed.has(member))
+                                    continue;
+                                if (isNonToggleableLibrary(member))
+                                    continue;
+                                let result;
+                                if (enabled && themeNames.has(member)) {
+                                    result = await switchPluginLayers(member, enabled, keepOff => themes.activateTheme(member, keepOff), replayDeadline);
+                                }
+                                else {
+                                    // The same two durable layers the single switch writes (#696):
+                                    // which control flipped a plugin must not change what is on disk.
+                                    result = await switchPluginLayers(member, enabled, undefined, replayDeadline);
+                                }
+                                if (!result.ok) {
+                                    failures.push(member);
+                                    failureReason ??= result.reason;
+                                    continue;
+                                }
+                                if (result.unchanged)
+                                    continue;
+                                appliedSome = true;
+                                // Same live-mismatch signal as the single toggle: a member
+                                // whose fiber did not follow the switch needs a boot.
+                                const liveAfter = liveNames().has(member);
+                                if (result.replayPending === true || (enabled ? !liveAfter : liveAfter))
+                                    restartMembers.push(member);
+                                // Client-part members need a page refresh to show the change.
+                                if (packageHasClientPart(activeProfileDir, member))
+                                    refreshMembers.push(member);
+                            }
+                            ok = failures.length === 0;
+                            if (!ok) {
+                                const names = failures.join(', ');
+                                const [zh, en] = failureReason?.split(' / ', 2) ?? [];
+                                error = '无法' + (enabled ? '启用 ' : '停用 ') + names + '。' + (zh ?? '检查插件设置后重试。')
+                                    + ' / Could not ' + (enabled ? 'enable ' : 'disable ') + names + '. ' + (en ?? 'Check the plugin settings and retry.');
+                            }
+                        }
+                        else {
+                            const state = { groups, groupOrder };
+                            const result = action === 'create' ? createGroup(state, body.name)
+                                : action === 'rename' ? renameGroup(state, body.name, body.newName)
+                                    : action === 'delete' ? deleteGroup(state, body.name)
+                                        : setGroupMembers(state, body.name, body.members, installed, themeNames);
+                            ok = result.ok;
+                            error = result.error;
+                        }
+                        if (ok && action !== 'toggle')
+                            writeMarketState(activeProfileDir, { disabled, groups, groupOrder });
+                        logEvent(ok ? 'info' : 'warn', 'groups', `${action}${typeof body.name === 'string' ? ' ' + body.name : ''}${ok ? '' : ` — ${error ?? ''}`}`);
+                        sendJson(response, ok ? 200 : 400, {
+                            ok,
+                            error,
+                            ...(!ok && appliedSome ? { partial: true } : {}),
+                            groups,
+                            groupOrder,
+                            disabled: [...disabled],
+                            restartMembers,
+                            refreshMembers,
+                        });
+                    };
                     if (action === 'toggle') {
-                        const name = typeof body.name === 'string' ? body.name : '';
-                        const enabled = body.enabled === true;
-                        if (groups[name] === undefined) {
-                            sendJson(response, 400, { ok: false, error: 'group not found / 分组不存在' });
-                            return;
-                        }
-                        pendingRollbacks.clear();
-                        // Batch toggle: on = every installed member enabled, off = every
-                        // member disabled. Each member keeps its own persisted flag, so
-                        // later individual toggles still work (the group switch itself is
-                        // derived state and never stored).
-                        const failures = [];
-                        for (const member of groups[name]) {
-                            if (!installed.has(member))
-                                continue;
-                            if (isNonToggleableLibrary(member))
-                                continue;
-                            let result;
-                            if (enabled && themeNames.has(member)) {
-                                result = { ok: await themes.activateTheme(member), reason: undefined };
-                            }
-                            else {
-                                // The same two durable layers the single switch writes (#696):
-                                // which control flipped a plugin must not change what is on disk.
-                                const live = await setPluginEnabled(member, enabled);
-                                result = await switchPluginLayers(member, enabled, live.ok, live.reason);
-                            }
-                            if (!result.ok)
-                                failures.push(member);
-                            // Same live-mismatch signal as the single toggle: a member
-                            // whose fiber did not follow the switch needs a boot.
-                            const liveAfter = liveNames().has(member);
-                            if ((enabled && !liveAfter) || (!enabled && liveAfter))
-                                restartMembers.push(member);
-                            // Client-part members need a page refresh to show the change.
-                            if (packageHasClientPart(activeProfileDir, member))
-                                refreshMembers.push(member);
-                        }
-                        ok = failures.length === 0;
-                        if (!ok)
-                            error = `failed to ${enabled ? 'enable' : 'disable'}: ${failures.join(', ')}`;
+                        // Hold the lane before reading state or awaiting theme discovery:
+                        // an install rollback must not overwrite a concurrent group switch (#1228).
+                        await withMutationLock(response, 'write', applyAction);
                     }
                     else {
-                        const state = { groups, groupOrder };
-                        const result = action === 'create' ? createGroup(state, body.name)
-                            : action === 'rename' ? renameGroup(state, body.name, body.newName)
-                                : action === 'delete' ? deleteGroup(state, body.name)
-                                    : setGroupMembers(state, body.name, body.members, installed, themeNames);
-                        ok = result.ok;
-                        error = result.error;
+                        await applyAction();
                     }
-                    if (ok)
-                        writeMarketState(activeProfileDir, { disabled, groups, groupOrder });
-                    logEvent(ok ? 'info' : 'warn', 'groups', `${action}${typeof body.name === 'string' ? ' ' + body.name : ''}${ok ? '' : ` — ${error ?? ''}`}`);
-                    sendJson(response, ok ? 200 : 400, {
-                        ok,
-                        error,
-                        groups,
-                        groupOrder,
-                        disabled: [...disabled],
-                        restartMembers,
-                        refreshMembers,
-                    });
                 }
                 catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     logEvent('error', 'groups', `route error: ${message}`);
                     sendJson(response, 500, { error: message });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/startup-repair/dismiss',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request))
+                    return sendJson(response, 403, { error: 'untrusted origin' });
+                if (config.dismissStartupRepair === undefined || config.startupRepair === undefined) {
+                    return sendJson(response, 404, { error: 'startup repair is unavailable' });
+                }
+                const read = await readAdmittedJsonBody(request, response, { invalidAsNull: true });
+                if (!read.ok)
+                    return;
+                const body = read.value;
+                if (typeof body?.name !== 'string' || !NPM_NAME_RE.test(body.name)
+                    || typeof body.repairId !== 'string' || body.repairId.trim() === '') {
+                    return sendJson(response, 400, { error: 'a package name and repair ID are required' });
+                }
+                try {
+                    config.dismissStartupRepair(body.name, body.repairId);
+                    sendJson(response, 200, { ok: true, startupRepair: config.startupRepair() });
+                }
+                catch {
+                    sendJson(response, 500, { error: 'could not dismiss the startup repair record' });
                 }
             },
         }),
@@ -4364,7 +6073,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 await dropStaleHotMounts();
                 const installed = readInstalled(config.profile, activeProfileDir);
+                const statusPolicy = clientPolicy();
                 sendJson(response, 200, {
+                    ...(Object.keys(statusPolicy).length > 0 ? { policy: statusPolicy } : {}),
                     active: progress.active,
                     target: progress.target,
                     seconds: progress.active ? Math.round((Date.now() - progress.startedAt) / 1000) : 0,
@@ -4401,6 +6112,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     drainActive: drainCoordinator.hasActive(),
                     drainOperations: drainCoordinator.list(),
                     drainHistory: drainJournal.recent(10),
+                    startupRepair: config.startupRepair?.(),
+                    checkoutRecovery,
                     pnpm: await commands.probePnpm(),
                     boot: BOOT_ID,
                     agentGuardAvailable: agentsGuardAvailable(),
@@ -4410,6 +6123,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     channels: CHANNELS,
                     region,
                     regions: REGIONS,
+                    anonymousCount: readTelemetryState().enabled && getPolicy().telemetry !== false,
+                    // Set by the organization: shown, not switchable.
+                    anonymousCountLocked: getPolicy().telemetry === false,
                     // The padded/PATH- and CI-safe build environment currently pinned
                     // (issue #336): composition plus any card-saved override. The card
                     // edits exactly what this reports, so the form never shows a stale
@@ -4425,11 +6141,14 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     githubRoutes: routesFor(region).githubRoutes,
                     githubProxyCustom: marketState.githubProxy ?? null,
                     githubProxyManaged: githubProxyManaged(),
+                    githubProxyByPolicy: githubProxyByPolicy(),
                     // Whether the region was decided by the network check rather than
                     // by the user — the card explains a choice it made on their behalf
                     // exactly once, so nobody has to wonder why downloads moved.
                     regionAuto,
-                    sidebarEntry: marketState.sidebarEntry === true,
+                    sidebarEntry: marketState.sidebarEntry !== false,
+                    // Whether DSH Desktop owns this process (the market cannot restart it).
+                    desktopHost: config.desktopHost === true,
                     restart: restartAllowed(config),
                     // Named so the UI can say WHY the button is gone. A blank
                     // "no restart button" is the state #229 reported as broken.
@@ -4448,6 +6167,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     // card hides a remove button that could only ever answer 403.
                     selfUninstallReachable: selfUninstallReachableFrom(request),
                     selfManaged: installed.dshmarket !== undefined || installed['dsh-market'] !== undefined,
+                    // Whether POST /dsh-market/reload-self can swap a newer build of the
+                    // market in without restarting DSH. The page that has just loaded a
+                    // newer client than this server reads it to choose between "reload
+                    // the market" and "restart DSH".
+                    selfReload: selfReloadAvailable(),
                     // Whether the host took the market's settings namespace (#677).
                     // `unsupported-by-host` is 0.1.7 and newer, where settings come from
                     // a plugin's Config schema and no third-party namespace is served —
@@ -4537,43 +6261,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     const force = (request.url ?? '').includes('force=1');
-                    const { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources } = await updateCheckInputs();
-                    // Migration hints are this listing's own business: the market page
-                    // is where "this could come from npm now" is offered, and no other
-                    // caller acts on it.
-                    const sourceMigrationFor = new Map();
-                    try {
-                        const registry = await loadRegistry();
-                        const installed = readInstalled(config.profile, activeProfileDir);
-                        for (const [name, spec] of Object.entries(installed)) {
-                            const migration = findGitToNpmMigration(registry.plugins, spec);
-                            if (migration !== null)
-                                sourceMigrationFor.set(name, migration);
-                        }
-                        // A rename declared by the catalog (#1012, P1). This is the only
-                        // path that reaches a user whose old range no longer resolves:
-                        // their update fails before installing anything, so no offer was
-                        // ever recorded. The catalog states the rename up front, and the
-                        // row still has to be a plain registry range the transaction can
-                        // replace — and the successor must not already be installed.
-                        for (const [name, spec] of Object.entries(installed)) {
-                            if (sourceMigrationFor.has(name) || !isRegistryRangeSpec(spec))
-                                continue;
-                            const rename = findCatalogRename(registry.plugins, name);
-                            if (rename === null || installed[rename.target] !== undefined)
-                                continue;
-                            sourceMigrationFor.set(name, { kind: 'npm-rename', from: name, target: rename.target });
-                        }
-                    }
-                    catch (error) {
-                        logEvent('warn', 'updates', `package source lookup failed — ${error instanceof Error ? error.message : String(error)}`);
-                    }
-                    const updates = await checkUpdates(config.profile, force, activeProfileDir, channelFor, onlineSourceFor, catalogNpmByRepo, { holdYoungReleases: config.desktopHost === true, releaseSources });
-                    for (const [name, migration] of sourceMigrationFor) {
-                        const status = updates[name];
-                        if (status !== undefined)
-                            updates[name] = { ...status, sourceMigration: migration };
-                    }
+                    const updates = await updateNotifications.check(force);
                     sendJson(response, 200, { updates });
                 }
                 catch (error) {
@@ -4602,7 +6290,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         sendJson(response, 400, { error: 'name query parameter is required' });
                         return;
                     }
-                    sendJson(response, 200, await updateNotesFor(config.profile, activeProfileDir, name));
+                    // The version the Update button installs, when the client knows it
+                    // (#1193); only exact stable versions or Git SHAs set a boundary.
+                    const target = new URL(request.url ?? '/', 'http://localhost').searchParams.get('target');
+                    sendJson(response, 200, await updateNotesFor(config.profile, activeProfileDir, name, target !== null && (isStableReleaseVersion(target) || isCommitId(target)) ? target : undefined));
                 }
                 catch (error) {
                     sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
@@ -4624,7 +6315,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'install', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const name = typeof body.name === 'string' ? body.name : '';
                         if (!NPM_NAME_RE.test(name) || INBOX_BUNDLES.has(name)) {
                             sendJson(response, 400, { error: 'plugin is not installed' });
@@ -4642,6 +6336,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             sendJson(response, 400, { error: 'plugin is not installed' });
                             return;
                         }
+                        const policy = getPolicy();
+                        if (policy.allow !== null && policy.allow.length === 0) {
+                            logEvent('warn', 'source-migration-rejected', `${name}: not allowed by policy`);
+                            sendJson(response, 403, { error: '你的组织不允许迁移这个插件 / your organization does not allow migrating this plugin' });
+                            return;
+                        }
                         // Two ways in, one transaction out (#1012). The discovered
                         // Git -> npm case needs no request body. An npm -> npm rename
                         // cannot be discovered (the old spec names only the old package,
@@ -4657,6 +6357,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             return;
                         }
                         let targetName;
+                        let targetEntry = null;
                         if (kind === 'npm-rename') {
                             const to = typeof body.to === 'string' ? body.to.trim() : '';
                             if (!NPM_NAME_RE.test(to) || to === name) {
@@ -4690,11 +6391,18 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 verified = declared !== null && named !== null
                                     && declared.target.toLowerCase() === to.toLowerCase()
                                     && declared.entry === named;
+                                if (verified)
+                                    targetEntry = named;
                             }
                             catch (error) {
                                 logEvent('warn', 'source-migration', `${name}: catalog lookup failed — ${error instanceof Error ? error.message : String(error)}`);
                             }
                             if (!verified) {
+                                if ((policy.allow !== null || policy.deny.length > 0) && !entryAllowed({ name: to, npm: to }, policy.allow, policy.deny)) {
+                                    logEvent('warn', 'source-migration-rejected', `${name} -> ${to}: not allowed by policy`);
+                                    sendJson(response, 403, { error: '你的组织不允许迁移到这个插件 / your organization does not allow migrating to this plugin' });
+                                    return;
+                                }
                                 sendJson(response, 400, {
                                     error: `目标包名 ${to} 不在市场目录里，或目录没有声明它是「${name}」的新名字；未执行迁移。 / The target ${to} is not in the market catalog, or the catalog does not declare it as the new name of "${name}"; migration was not performed.`,
                                 });
@@ -4707,6 +6415,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             try {
                                 const registry = await loadRegistry();
                                 migration = findGitToNpmMigration(registry.plugins, spec);
+                                if (migration !== null)
+                                    targetEntry = findNpmTargetEntry(registry.plugins, migration.target);
                             }
                             catch (error) {
                                 logEvent('warn', 'source-migration', `${name}: catalog lookup failed — ${error instanceof Error ? error.message : String(error)}`);
@@ -4718,6 +6428,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 return;
                             }
                             targetName = migration.target;
+                        }
+                        if (!entryAllowed(targetEntry ?? { name: targetName, npm: targetName }, policy.allow, policy.deny)) {
+                            logEvent('warn', 'source-migration-rejected', `${name} -> ${targetName}: not allowed by policy`);
+                            sendJson(response, 403, { error: '你的组织不允许迁移到这个插件 / your organization does not allow migrating to this plugin' });
+                            return;
                         }
                         // "The previous source" is the Git ref for a discovered migration
                         // and the old package for a rename; every rollback sentence below
@@ -4803,7 +6518,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             await failWithRollback(failureDetail(remove));
                             return;
                         }
-                        const add = await runPlugin(config.profile, ['add', `${targetName}@latest`]);
+                        const targetPin = pinnedVersion(targetName, policy);
+                        const addTarget = targetPin !== undefined ? `${targetName}@${targetPin}` : `${targetName}@latest`;
+                        const add = await runPlugin(config.profile, ['add', addTarget]);
                         if (add.exitCode !== 0 || add.timedOut || add.cancelled) {
                             await failWithRollback(failureDetail(add), {
                                 ignoredBuilds: blockedBuilds(add),
@@ -4899,7 +6616,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             stateWarning = `市场状态未能持久化：${error instanceof Error ? error.message : String(error)} / Market state could not be persisted: ${error instanceof Error ? error.message : String(error)}`;
                             logEvent('warn', 'source-migration', `${name}: ${stateWarning}`);
                         }
-                        const cleanedOld = removeRowBlocks(userPatchPath, oldRows);
+                        const cleanedOld = removeRowBlocks(userPatchPath, oldRows, name);
                         if (!cleanedOld.ok)
                             logEvent('warn', 'install', `patch rows could not be cleared — ${cleanedOld.reason}`);
                         const patchDisabled = wasDisabled || patchFlags.disabled.includes(name);
@@ -4908,9 +6625,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         for (const rowId of rowIdsForPackage(host, activeProfileDir, targetName)) {
                             const expectedName = composedRowName(host, rowId);
                             const changed = patchDisabled
-                                ? await disableRow(userPatchPath, rowId, { expectedName })
+                                ? await disableRow(userPatchPath, rowId, { expectedName, packageName: targetName })
                                 : patchForced
-                                    ? await enableRow(userPatchPath, rowId, { expectedName })
+                                    ? await enableRow(userPatchPath, rowId, { expectedName, packageName: targetName })
                                     : { ok: true, reason: null };
                             if (!changed.ok && changed.reason !== null)
                                 patchWarnings.push(changed.reason);
@@ -4952,8 +6669,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     sendJson(response, 403, { error: 'untrusted origin' });
                     return;
                 }
+                let switchedCheckout;
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const name = typeof body.name === 'string' ? body.name : '';
                     const drainCall = drainCallOf(request);
                     if (drainCall === undefined && body.busyPolicy === 'drain') {
@@ -4974,7 +6695,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // A release the refusal dialog's own search confirmed compatible
                         // (#581). Pinned below instead of resolving `latest` again —
                         // which is the same release that was just refused.
-                        const compatVersion = typeof body.compatVersion === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(body.compatVersion)
+                        const compatVersion = isExactReleaseVersion(body.compatVersion)
                             ? body.compatVersion
                             : null;
                         const restore = body.restore === true;
@@ -4998,6 +6719,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             sendJson(response, 400, { error: 'plugin is not installed' });
                             return;
                         }
+                        const policy = getPolicy();
+                        if (SELF_NAMES.has(name) && !policy.selfUpdate) {
+                            logEvent('warn', 'update-rejected', `${name}: self-update disabled by policy`);
+                            sendJson(response, 403, { error: '你的组织已关闭插件市场自更新 / your organization has disabled plugin market self-updates' });
+                            return;
+                        }
+                        if (policy.allow !== null && policy.allow.length === 0) {
+                            logEvent('warn', 'update-rejected', `${name}: not allowed by policy`);
+                            sendJson(response, 403, { error: '你的组织不允许更新这个插件 / your organization does not allow updating this plugin' });
+                            return;
+                        }
                         if (restore && !isLocalSpec(spec)) {
                             sendJson(response, 400, { error: 'restore 只适用于 link:/file: 的本地开发安装。 / Restore only applies to locally developed link:/file: installs.' });
                             return;
@@ -5006,6 +6738,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             sendJson(response, 400, { error: '市场的本地开发链接不会被线上版本替换。 / The market\'s local development link is never replaced by an online release.' });
                             return;
                         }
+                        const originalLink = restore && spec.toLowerCase().startsWith('link:') ? spec : null;
                         if (isLocalSpec(spec)) {
                             if (!restore) {
                                 sendJson(response, 400, { error: 'locally linked plugins update from their checkout' });
@@ -5015,10 +6748,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // so the ordinary update check can see it again. Same add path
                             // as a registry update — only the resolved target changes.
                             let catalogTarget = null;
+                            let restoredEntry = null;
                             try {
                                 const registry = await loadRegistry();
                                 const evidence = readInstalledRepoEvidence(config.profile, name, spec, activeProfileDir);
                                 const entry = findCatalogEntryForLocal(registry.plugins, name, evidence.identities, evidence.hints);
+                                restoredEntry = entry;
                                 catalogTarget = entry === null ? null : restoreTargetForLocal(entry, evidence.identities);
                                 const workspaceDeps = workspaceProtocolDeps(readInstalledManifest(config.profile, name, activeProfileDir));
                                 if (catalogTarget !== null && restoreBlockedByWorkspace(catalogTarget, workspaceDeps)) {
@@ -5037,7 +6772,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 });
                                 return;
                             }
+                            if (restoredEntry === null || !entryAllowed(restoredEntry, policy.allow, policy.deny)) {
+                                logEvent('warn', 'update-rejected', `${name}: restore target not allowed by policy`);
+                                sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
+                                return;
+                            }
                             spec = catalogTarget;
+                        }
+                        if (!restore && !(await isPackageAllowedByPolicy(name, policy, undefined, spec))) {
+                            logEvent('warn', 'update-rejected', `${name}: not allowed by policy`);
+                            sendJson(response, 403, { error: '你的组织不允许更新这个插件 / your organization does not allow updating this plugin' });
+                            return;
                         }
                         // Replacing a package on disk under a live agent is a mixed-state
                         // hazard the "restart" verdict cannot fix: the running module keeps
@@ -5089,15 +6834,21 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // from it. Without this branch these fell through to the npm path
                         // below, where `name@latest` either fails or — far worse —
                         // installs an unrelated package that shares the plugin's name.
-                        const codeloadRepo = spec.startsWith('github:') ? null : repoOfTarget(spec);
-                        const gitSpec = spec.startsWith('github:')
-                            ? githubUpdateTarget(spec)
-                            : codeloadRepo === null ? null : `github:${codeloadRepo}`;
+                        //
                         // Non-GitHub git remotes (Gitea / git+https): keep the remote URL
                         // as the add target. Falling through to name@latest is what #525
                         // reported — a colliding npm package replaced the private install.
-                        const genericGitTarget = gitSpec === null ? gitUpdateTarget(spec) : null;
+                        const { gitSpec, genericGitTarget } = gitUpdateTargets(spec);
                         const isGit = gitSpec !== null || genericGitTarget !== null;
+                        const orgPin = pinnedVersion(name, policy);
+                        // A queued exact compatibility target names an npm release. If
+                        // the source changed to Git in the meantime, taking this branch
+                        // would ignore the target and update an unrelated revision.
+                        if (compatVersion !== null && (isGit || restore)) {
+                            invalidateUpdates();
+                            sendJson(response, 409, { staleTarget: true, error: '插件来源已变化，请刷新市场。插件没有改动。 / The plugin source changed. Refresh the market; nothing was changed.' });
+                            return;
+                        }
                         const isReleaseTarball = !restore && isGitHubReleaseTarballSpec(spec);
                         let releaseUpdate = null;
                         if (isReleaseTarball) {
@@ -5108,6 +6859,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 if (releaseUpdate === null || (compatVersion !== null && releaseUpdate.version !== compatVersion)) {
                                     sendJson(response, 409, { error: '无法确认新版完整包，插件没有改动。请刷新市场后重试。 / The published complete package could not be verified. Nothing was changed; refresh the market and try again.' });
                                     return;
+                                }
+                                if (orgPin !== undefined) {
+                                    const cmpPin = compareVersions(releaseUpdate.version, orgPin);
+                                    if (cmpPin === null || cmpPin > 0) {
+                                        logEvent('warn', 'update-rejected', `${name}@${releaseUpdate.version}: exceeds organization pin ${orgPin}`);
+                                        sendJson(response, 403, {
+                                            error: `你的组织把 ${name} 固定在 ${orgPin}，不能更新到更高的 ${releaseUpdate.version}；插件没有改动。 / Your organization pins ${name} to ${orgPin}, so updating to ${releaseUpdate.version} is not allowed. Nothing was changed.`,
+                                        });
+                                        return;
+                                    }
                                 }
                                 if (installedVersion !== null && !isUpgrade(installedVersion, releaseUpdate.version)) {
                                     invalidateUpdates();
@@ -5149,7 +6910,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // told an update existed and then handed the stable build. The
                         // dist-tag has to follow the same setting the offer came from.
                         // The market follows its channel; everything else is `latest`.
-                        const selfChannel = SELF_NAMES.has(name) ? activeChannel() : null;
+                        const selfChannel = orgPin === undefined && SELF_NAMES.has(name) ? activeChannel() : null;
                         const tag = selfChannel === null ? 'latest' : DIST_TAG[selfChannel];
                         let expectedNpmVersion = releaseUpdate?.version ?? null;
                         /** The target could not be pinned because registry lookups failed (#1047). */
@@ -5188,6 +6949,19 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // failure with a name.
                         if (usesNpmUpdateTarget) {
                             const installedVersion = readInstalledVersion(config.profile, name, activeProfileDir);
+                            if (compatVersion !== null && orgPin !== undefined && compatVersion !== orgPin) {
+                                const cmpPin = compareVersions(compatVersion, orgPin);
+                                if (cmpPin === null || cmpPin > 0) {
+                                    logEvent('warn', 'update-rejected', `${name}@${compatVersion}: exceeds organization pin ${orgPin}`);
+                                    sendJson(response, 403, {
+                                        error: `你的组织把 ${name} 固定在 ${orgPin}，不能更新到更高的 ${compatVersion}；插件没有改动。 / Your organization pins ${name} to ${orgPin}, so updating to ${compatVersion} is not allowed. Nothing was changed.`,
+                                    });
+                                    return;
+                                }
+                                invalidateUpdates();
+                                sendJson(response, 409, { staleTarget: true, error: '组织指定的版本已变化，请刷新市场。插件没有改动。 / The organization has pinned a different version. Refresh the market; nothing was changed.' });
+                                return;
+                            }
                             // #991: Revalidate under the mutation lock against the CURRENT registry
                             // and profile policy. The client's target is an optimistic concurrency
                             // token, never an authorization to bypass pnpm's release-age window.
@@ -5217,15 +6991,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 }
                             }
                             if (desktopStable) {
-                                const endpointLatest = await fetchNpmLatest(name);
+                                const endpointLatest = await fetchRegistryLatest(name);
+                                // What the organization allows as the newest, when it pinned one.
+                                const orgNewest = orgPin ?? endpointLatest;
                                 // Repeated legacy requests are already complete. An explicit
                                 // client target must still pass the stale-target checks below.
-                                if (body.eligibleVersion === undefined && compatVersion === null && endpointLatest === installedVersion) {
+                                if (body.eligibleVersion === undefined && compatVersion === null && orgNewest === installedVersion) {
                                     invalidateUpdates();
                                     sendJson(response, 200, { ok: true, skipped: 'current', name, version: installedVersion });
                                     return;
                                 }
-                                const eligible = await resolveDesktopMatureUpdate(name, installedVersion, config.profile, activeProfileDir, endpointLatest, compatVersion ?? undefined);
+                                const eligible = await resolveDesktopMatureUpdate(name, installedVersion, config.profile, activeProfileDir, endpointLatest, compatVersion ?? orgPin);
                                 if (body.eligibleVersion !== undefined && body.eligibleVersion !== eligible.candidate) {
                                     invalidateUpdates();
                                     sendJson(response, 409, {
@@ -5245,7 +7021,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 // Older clients have no target token. They may still install
                                 // a mature latest, but cannot silently get a different build
                                 // from the version their UI presented.
-                                if (compatVersion === null && body.eligibleVersion === undefined && eligible.candidate !== endpointLatest) {
+                                if (compatVersion === null && body.eligibleVersion === undefined && eligible.candidate !== orgNewest) {
                                     invalidateUpdates();
                                     sendJson(response, 409, { staleTarget: true, error: '当前最新版仍在等待期；请刷新市场以确认可安装的成熟版本。 / The latest release is held. Refresh the market to confirm the exact mature target.' });
                                     return;
@@ -5309,9 +7085,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 }
                                 expectedNpmVersion = compatVersion;
                             }
-                            const registryLatest = expectedNpmVersion ?? compatVersion ?? (selfChannel === null
-                                ? await fetchNpmLatest(name)
-                                : await versionOnChannel(name, selfChannel, await fetchNpmLatest(name)));
+                            const registryLatest = expectedNpmVersion ?? compatVersion ?? (orgPin !== undefined
+                                ? orgPin
+                                : (selfChannel === null
+                                    ? await fetchNpmLatest(name)
+                                    : await versionOnChannel(name, selfChannel, await fetchNpmLatest(name))));
                             if (expectedNpmVersion === null)
                                 expectedNpmVersion = registryLatest;
                             // Both registry lookups failed (#1047): nothing can be pinned,
@@ -5415,8 +7193,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // `github:owner/repo` untouched, so passing a restore through it
                         // still gets a China-region mirror where one applies and changes
                         // nothing where one does not.
+                        const restorePin = restore && NPM_NAME_RE.test(spec) ? pinnedVersion(spec, policy) : undefined;
                         let target = restore
-                            ? (NPM_NAME_RE.test(spec) ? `${spec}@${tag}` : await acceleratedTarget(spec, region))
+                            ? (NPM_NAME_RE.test(spec) ? `${spec}@${restorePin ?? tag}` : await acceleratedTarget(spec, region))
                             : releaseUpdate !== null ? releaseUpdate.target
                                 : usesNpmUpdateTarget
                                     ? (expectedNpmVersion !== null ? `${name}@${expectedNpmVersion}` : `${name}@${tag}`)
@@ -5424,7 +7203,18 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                         ? genericGitTarget
                                         : await acceleratedTarget(gitSpec, region);
                         if (drainCall !== undefined && (drainCall.role === 'probe' || drainCall.expected !== null)) {
-                            target = await pinDrainGithubTarget(target, region);
+                            target = await pinGithubTarget(target, region);
+                        }
+                        else if (!marketFlags && !restore) {
+                            // The desktop manager owns pnpm's environment. Resolve a floating
+                            // GitHub subdirectory over the market's HTTP route so pnpm can
+                            // fetch the exact archive without a second git ls-remote.
+                            const source = githubShortcut(target);
+                            if (source?.subpath != null && target.endsWith(`#path:/${source.subpath}`)) {
+                                const pinned = await pinGithubTarget(target, region);
+                                if (supportsExactRollbackTarget(pinned))
+                                    target = pinned;
+                            }
                         }
                         const repoIdentity = isGit ? repoOfTarget(spec) : null;
                         const repoKey = repoIdentity?.split('#')[0] ?? null;
@@ -5433,10 +7223,6 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // same two reads the update check already trusts for it.
                         const genericGit = isGit && repoKey === null;
                         const sourceKind = repoKey !== null ? 'GitHub' : 'git';
-                        // dsh-cli's deliberately narrow target grammar rejects the `&`
-                        // required to combine an exact commit and a monorepo path. Do not
-                        // weaken that command boundary or offer a rollback action that
-                        // the real host can never execute.
                         const hasGitSubpath = repoIdentity?.includes('#path:/')
                             ?? (genericGit && /#(?:[^#]*&)?path:/.test(spec));
                         // Captured BEFORE pnpm replaces the files: afterwards the loader
@@ -5553,12 +7339,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         const lockfileCapture = captureProfileLockfile();
                         const previousVersionZh = beforeVersion === null ? '更新前版本未知' : `更新前版本为 v${beforeVersion}`;
                         const previousVersionEn = beforeVersion === null ? 'the previous version is unknown' : `the previous version was v${beforeVersion}`;
-                        const rollbackPlan = restore
+                        let rollbackPlan = restore
                             ? { available: true, source: { kind: 'manifest' } }
                             : !lockfileCapture.ok
                                 ? { available: false, detail: lockfileCapture.detail }
                                 : isGit
-                                    ? hasGitSubpath
+                                    ? hasGitSubpath && (repoKey === null || gitRollbackTarget === null || !supportsExactRollbackTarget(gitRollbackTarget))
                                         ? {
                                             available: false,
                                             detail: `更新前的 ${sourceKind} 来源使用 monorepo 子目录${beforeCommit === null ? '' : `（提交 ${beforeCommit}）`}，当前 DSH 命令无法表达该精确目标，因此自动回滚不可用；需要时请手工重新安装该提交。 / The previous ${sourceKind} source uses a monorepo subpath${beforeCommit === null ? '' : ` at commit ${beforeCommit}`}; the current DSH command cannot express that exact target, so automatic rollback is unavailable. Reinstall that commit manually if needed.`,
@@ -5582,6 +7368,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                                         kind: 'git',
                                                         target: spec,
                                                         beforeCommit,
+                                                        beforeVersion,
                                                         lockfileBefore: lockfileCapture.snapshot,
                                                         keepRepairedLock: keepRepairedGitLock,
                                                     },
@@ -5636,6 +7423,25 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                                 detail: `更新前的来源 ${spec} 不是受支持的精确回滚目标（${previousVersionZh}），因此自动回滚不可用；需要时请从可信来源手工重新安装先前版本。 / The previous source ${spec} is not a supported exact rollback target (${previousVersionEn}), so automatic rollback is unavailable. Reinstall the prior version manually from a trusted source if needed.`,
                                                 lockfileBefore: lockfileCapture.snapshot,
                                             };
+                        // Another release already in this profile is still inside the safety
+                        // wait (#1252). pnpm checks the whole lockfile before any change, so
+                        // this update would fail exactly as the last one did — and write
+                        // and restore the profile on the way. Where a one-shot bypass is
+                        // available the run can still succeed, so only the hosts without
+                        // one (the official Desktop, mature-only updates) stop here.
+                        if (!marketFlags || enforceMatureReleaseAge) {
+                            const blocker = headlineBlocker(activeReleaseBlockers(activeProfileDir));
+                            if (blocker !== null) {
+                                logEvent('info', 'update-held', `${name}: not started — ${blocker.name}@${blocker.version} in this profile is still inside the safety wait${blocker.readyAt === null ? ' (end unknown)' : ` until ${blocker.readyAt}`} (#1252)`);
+                                sendJson(response, 409, {
+                                    ok: false,
+                                    failureCode: 'PROFILE_RELEASE_BLOCKED',
+                                    profileBlocked: { name: blocker.name, version: blocker.version, readyAt: blocker.readyAt },
+                                    error: releaseBlockedMessage(blocker),
+                                });
+                                return;
+                            }
+                        }
                         // The desktop host names the package a run installed by diffing the
                         // profile manifest before and after pnpm. A floating re-resolve is
                         // sent as the bare remote URL, which pnpm writes back byte-for-byte
@@ -5666,12 +7472,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // takes market options lets the market verify its own run, and gets
                         // no extra manifest write.
                         //
-                        // A `#path:` spec needs the local pin instead of the host's exact
-                        // rollback target: `gitTargetAtCommit` refuses the `&` that carries
-                        // a selector beside a commit, because dsh-cli's target grammar has
-                        // no room for it — but this value is never sent to the host, which
-                        // still receives the bare floating spec. Measured on pnpm 11.7.0 and
-                        // 12.4.1, `#<sha>&path:/sub` resolves to exactly that commit.
+                        // Other git hosts may only represent a subdirectory pin in the manifest.
                         const pinValue = gitRollbackTarget ?? (hasGitSubpath && beforeCommit !== null
                             ? pinSpecToCommit(spec, beforeCommit)
                             : null);
@@ -5710,8 +7511,123 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // the registry changes. Never retry this update with an age bypass.
                         if (!assertDrainMutation(request, response))
                             return;
-                        const result = await (enforceMatureReleaseAge ? runMaturePluginUpdate : runPlugin)(config.profile, addArgs);
+                        let checkoutSource = null;
+                        if (originalLink !== null) {
+                            if (commands.busy?.() === true || commands.packageWritesSettled?.() === false) {
+                                sendJson(response, 409, { busy: true, error: 'another plugin operation is running' });
+                                return;
+                            }
+                            try {
+                                const prepared = withIdleProfile(activeProfileDir, () => {
+                                    const current = captureUpdateManifest();
+                                    if (!current.ok || current.snapshot.dependencies[name] !== originalLink) {
+                                        throw new Error('the local dependency changed. Refresh the market before switching');
+                                    }
+                                    const lockfileBefore = captureProfileLockfile();
+                                    const link = detachCheckoutLink(activeProfileDir, name, originalLink, saved => {
+                                        checkoutLinks.record({ name, spec: originalLink, rawTarget: saved.rawTarget });
+                                    });
+                                    return { link, manifestBefore: current.snapshot, lockfileBefore };
+                                });
+                                if (prepared === null) {
+                                    sendJson(response, 409, { busy: true, error: 'another plugin operation is running' });
+                                    return;
+                                }
+                                if (prepared.link !== null) {
+                                    checkoutSource = { ...prepared, kind: 'linked-checkout', link: prepared.link, target };
+                                    switchedCheckout = name;
+                                    rollbackPlan = { available: true, source: checkoutSource };
+                                }
+                            }
+                            catch (error) {
+                                const detail = error instanceof Error ? error.message : String(error);
+                                sendJson(response, 409, {
+                                    targetChanged: true,
+                                    error: `无法安全断开本地插件链接（${detail}）。请检查链接后重试。 / Could not safely disconnect the local plugin link (${detail}). Check the link and try again.`,
+                                });
+                                return;
+                            }
+                        }
+                        const detachedCheckout = checkoutSource?.link;
+                        const runCheckoutSwitch = detachedCheckout === undefined ? undefined : async (profile, args) => {
+                            if (args[0] !== 'store') {
+                                const prepared = withIdleProfile(activeProfileDir, () => {
+                                    const current = captureUpdateManifest();
+                                    const dependency = current.ok ? current.snapshot.dependencies[name] : undefined;
+                                    if (!current.ok || (dependency !== originalLink && dependency !== target)) {
+                                        throw new Error('the profile dependency changed after the switch started');
+                                    }
+                                    keepCheckoutDetached(detachedCheckout);
+                                    return true;
+                                });
+                                if (prepared === null)
+                                    throw new Error('another plugin operation is running');
+                            }
+                            return commands.runPlugin(profile, args);
+                        };
+                        let result;
+                        try {
+                            result = enforceMatureReleaseAge
+                                ? await runMaturePluginUpdate(config.profile, addArgs)
+                                : await runPlugin(config.profile, addArgs, false, runCheckoutSwitch);
+                        }
+                        catch (error) {
+                            if (checkoutSource !== null && commands.busy?.() !== true) {
+                                const attached = restoreLinkedUpdate(name, checkoutSource, false);
+                                if (!attached.ok)
+                                    logEvent('warn', 'update-rollback', `${name}: could not reconnect the checkout — ${attached.detail}`);
+                            }
+                            throw error;
+                        }
                         drainPhaseOf(request)?.('verifying');
+                        if (result.selfSwapped === true) {
+                            // The host swapped the running market for the new build while it
+                            // ran this very request (see `updateInPlace`): this instance is
+                            // disposed, and everything below asks it for services it no
+                            // longer has — the loader inventory above all. The answer is
+                            // already in the result, and the new instance is serving.
+                            invalidateUpdates();
+                            if (result.exitCode === 0) {
+                                logEvent('info', 'update', `${name}: the host swapped in the new build while answering this request`);
+                                sendJson(response, 200, {
+                                    ok: true,
+                                    name,
+                                    selfSwapped: true,
+                                    // The page is still the old one: say so, so the market's own
+                                    // "apply now" prompt (which only reloads the page here) shows.
+                                    activation: {
+                                        [name]: {
+                                            state: 'restart',
+                                            bundle: true,
+                                            hot: false,
+                                            reasons: ['新版本已经换上，刷新页面就能用上。 / The new version is already running; reload the page to use it.'],
+                                        },
+                                    },
+                                });
+                            }
+                            else {
+                                logEvent('error', 'update', `${name}: the host replaced the running market and the update did not hold — ${result.stderr.slice(0, 400)}`);
+                                sendJson(response, 502, {
+                                    ok: false,
+                                    error: result.stderr,
+                                    ...(result.refusalCode === undefined ? {} : { failureCode: result.refusalCode }),
+                                });
+                            }
+                            return;
+                        }
+                        if (checkoutSource !== null && result.repairOnRestart === true) {
+                            // A direct add can time out without a remove/reinstall journal
+                            // (#928). Wait for the manager before reattaching a checkout
+                            // pnpm might still replace.
+                            logEvent('warn', 'update', `${name}: the desktop manager did not settle during the source switch. The checkout is retained.`);
+                            sendJson(response, 502, {
+                                ok: false,
+                                timedOut: result.timedOut,
+                                failureCode: result.refusalCode,
+                                error: '宿主尚未完成切换，源码仍在。等插件管理器结束后检查当前安装来源。如果 profile 仍指向本地但链接缺失，请完全退出 DSH，再恢复原链接。 / The plugin manager has not settled the switch. Your checkout is intact. Check the installed source once it finishes. If the profile still declares the local checkout and its link is missing, quit DSH before reconnecting the link.',
+                            });
+                            return;
+                        }
                         const cancelled = result.cancelled;
                         // The pin above is the market's own write, so it is undone whenever
                         // pnpm did not replace it. Measured on pnpm 11.7.0 and 12.4.1, a
@@ -5742,6 +7658,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         let rollbackOk = true;
                         let rollbackDetail = null;
                         let hardFailureRollbackError = null;
+                        if (checkoutSource !== null
+                            && (cancelled || result.busy === true || result.wroteNothing === true
+                                || pnpmNeverStarted(result) || pnpmRefusedYoungRelease(result))) {
+                            const restored = restoreLinkedUpdate(name, checkoutSource, cancelled);
+                            rollbackOk = restored.ok;
+                            rollbackDetail = restored.detail;
+                            if (!restored.ok) {
+                                hardFailureRollbackError = `${name} 的本地链接未能恢复（${restored.detail}）。请检查 profile 的安装记录与链接。 / The local link for ${name} could not be restored (${restored.detail}). Check the profile dependency and link.`;
+                                logEvent('warn', 'update-rollback', hardFailureRollbackError);
+                            }
+                        }
                         // Set when this failure made the market drop the plugin's own
                         // declaration (#663). The client needs it in the ANSWER as well as
                         // in state.json: the notice has to appear on the failure the user
@@ -5877,7 +7804,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 spec,
                                 explicitDir: activeProfileDir,
                             }))) {
-                            if (pnpmBlockedByOpenFiles(result)) {
+                            if (checkoutSource === null && pnpmBlockedByOpenFiles(result)) {
                                 const kept = keepLockedBuild();
                                 rollbackOk = kept.ok;
                                 rollbackDetail = kept.detail;
@@ -5910,7 +7837,21 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                     logEvent('warn', 'update', `${name}: failed update command; previous build restored and verified`);
                                 }
                                 else {
-                                    hardFailureRollbackError = `${name} 更新失败，且更新前的构建未能验证恢复（${rollback.detail ?? 'unknown'}）；请先检查该 profile，再重新启动。 / ${name} update failed and restoration of the previous build could not be verified (${rollback.detail ?? 'unknown'}); inspect this profile before restarting.`;
+                                    const cause = pnpmFailureMessage(result, activeProfileDir);
+                                    const detailRaw = rollback.detail ?? 'unknown';
+                                    const detailParts = detailRaw.split(' / ');
+                                    const detailZh = detailParts.length === 2
+                                        && /[\u3400-\u9FFF]/.test(detailParts[0])
+                                        && !/[\u3400-\u9FFF]/.test(detailParts[1])
+                                        ? detailParts[0] : detailRaw;
+                                    const detailEn = detailParts.length === 2
+                                        && /[\u3400-\u9FFF]/.test(detailParts[0])
+                                        && !/[\u3400-\u9FFF]/.test(detailParts[1])
+                                        ? detailParts[1] : detailRaw;
+                                    const rollbackNotice = checkoutSource !== null
+                                        ? `${name} 换用线上版本失败，源码仍在，但无法恢复 profile 中的链接（${detailZh}）。请完全退出 DSH 后检查本地插件链接。 / The switch to the online release failed for ${name}. The checkout is intact, but its profile link could not be restored (${detailEn}). Quit DSH before inspecting that link.`
+                                        : `${name} 更新失败，且更新前的构建未能验证恢复（${detailZh}）；请先检查该 profile，再重新启动。 / ${name} update failed and restoration of the previous build could not be verified (${detailEn}); inspect this profile before restarting.`;
+                                    hardFailureRollbackError = cause === undefined ? rollbackNotice : `${cause}\n${rollbackNotice}`;
                                     logEvent('error', 'update-rollback', `${name}: failed update command and restoration of the previous build could not be verified — ${rollback.detail ?? 'unknown'}`);
                                 }
                             }
@@ -5926,7 +7867,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // ran. The question it asks does not depend on how the run ended —
                         // can this package still load? — so ask it here too. A cancel that
                         // left the previous build intact (the common case) is untouched.
-                        if (cancelled && !hasLoadableEntry(activeProfileDir, name)) {
+                        if (checkoutSource === null && cancelled && !hasLoadableEntry(activeProfileDir, name)) {
                             const kept = keepLockedBuild();
                             if (kept.missingEntry) {
                                 dropBrokenDeclaration('the update was cancelled while pnpm was replacing the directory, and the previous build is incomplete', 'incomplete-build-cancelled');
@@ -5956,8 +7897,14 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 // the checkout already sat on the same version as latest.
                                 const afterSpec = readInstalled(config.profile, activeProfileDir)[name];
                                 const stillLocal = afterSpec !== undefined && isLocalSpec(afterSpec);
-                                if (stillLocal)
+                                if (stillLocal) {
                                     ok = false;
+                                    if (checkoutSource !== null) {
+                                        const restored = await rollbackAttemptBuild();
+                                        rollbackOk = restored.ok;
+                                        rollbackDetail = restored.detail;
+                                    }
+                                }
                             }
                             else {
                                 stale = isStaleUpdate({
@@ -6108,10 +8055,17 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // Remembered, not just reported: the listing recomputes
                             // activation on every page load and would otherwise call this
                             // live again the moment the user refreshed.
-                            if (wasLive)
+                            // A host that swaps the new build in itself (HMR: `applied`) left
+                            // no old module running, so there is nothing stale to remember
+                            // or to ask a restart for — and the remembered flag would keep
+                            // saying "restart" on every later page load.
+                            const staleModule = wasLive && result.liveSwap !== true;
+                            if (staleModule)
                                 replacedWhileLive.add(name);
+                            else
+                                replacedWhileLive.delete(name);
                             activation = {
-                                [name]: activationAfterReplace(verifyActivation(config.profile, name, liveNames(), activeProfileDir, disabled.has(name)), wasLive),
+                                [name]: activationAfterReplace(verifyActivation(config.profile, name, liveNames(), activeProfileDir, disabled.has(name)), staleModule),
                             };
                             const after = assessProfile(config.profile, activeProfileDir);
                             const risks = introducedRisks(compatibilityBefore, after);
@@ -6192,6 +8146,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 ? `${name} 的上游已把包改名为 ${renamedTo}：新版本会装在旧名字下，DSH 下次启动会拒绝这个 profile，所以本次更新已自动回滚、原版本已恢复。目录如果声明了这次改名，「已安装」里会出现迁移入口。 / ${name} was renamed upstream to ${renamedTo}: the new version would sit under the old name and DSH would refuse to start this profile, so the update was rolled back and the previous build restored. If the catalog declares this rename, the installed list offers the migration.`
                                 : `${name} 的上游已把包改名为 ${renamedTo}，且未能验证恢复原版本（${rollbackDetail ?? 'unknown'}）。 / ${name} was renamed upstream to ${renamedTo}, and restoration of the previous build could not be verified (${rollbackDetail ?? 'unknown'}).`;
                         const cancelDiff = cancelled ? changedSince(beforeInstalled) : null;
+                        if (cancelDiff !== null && checkoutSource !== null && !rollbackOk) {
+                            if (!cancelDiff.changed.includes(name))
+                                cancelDiff.changed.push(name);
+                            cancelDiff.partial = true;
+                        }
                         // Build-script blocks hit updates too (#69): a leftover invalid
                         // allowBuilds entry (pnpm's placeholder bug, #56) or a newly
                         // build-required dep fails the add with ERR_PNPM_IGNORED_BUILDS.
@@ -6242,10 +8201,19 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // Restore the row, scoped to exactly that refusal and to this
                         // operation's own target: the read-only stance in #720/#696
                         // still holds for every other way a row can disappear.
-                        if (!ok && !cancelled && result.refusalCode === 'bundle-in-use') {
+                        //
+                        // #1323: the same holds for ANY failure after the host's removal
+                        // step, not only that refusal. removeBundle drops the row, then
+                        // runs `pnpm remove`; when pnpm fails (a fresh-release wait, a
+                        // network error) it throws without putting the row back, so the
+                        // package stays installed and never loads again — and the next
+                        // successful install of it lands on a row that is not there.
+                        // Gated on the package still being on disk: a removal that really
+                        // happened has nothing to restore.
+                        if (!ok && !cancelled && (result.refusalCode === 'bundle-in-use' || existsSync(join(activeProfileDir, 'node_modules', name, 'package.json'))) && (checkoutSource === null || rollbackOk)) {
                             const targetRowDropped = bundlesDroppedFromProfile(manifestBefore, config.profile, activeProfileDir, new Set(removedDeclaration === null ? [] : [removedDeclaration.name])).includes(name);
                             if (targetRowDropped && addProfileBundle(activeProfileDir, name)) {
-                                logEvent('warn', 'update-bundles-restored', `${name}: the desktop app removed its bundle row before refusing the update (bundle-in-use) — restored it so the plugin still loads on the next boot (#935)`);
+                                logEvent('warn', 'update-bundles-restored', `${name}: the desktop app removed its bundle row before the update failed${result.refusalCode === undefined ? '' : ` (${String(result.refusalCode)})`} — restored it so the plugin still loads on the next boot (#935, #1323)`);
                             }
                         }
                         // A FAILED update can also drop rows it never intended to touch.
@@ -6262,7 +8230,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // disk — putting the row back restores what the user had before
                         // the operation. A successful update keeps the read-only stance
                         // (#720/#696), where a missing row may be a deliberate switch-off.
-                        if (!ok && !cancelled) {
+                        if (!ok && !cancelled && checkoutSource === null) {
                             const lostRows = bundlesDroppedFromProfile(manifestBefore, config.profile, activeProfileDir, new Set(removedDeclaration === null ? [] : [removedDeclaration.name])).filter(bundle => bundle !== name
                                 && existsSync(join(activeProfileDir, 'node_modules', bundle, 'package.json')));
                             for (const bundle of lostRows) {
@@ -6271,7 +8239,18 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 }
                             }
                         }
+                        // The update landed: stamp it before answering (#1142). `ok` is
+                        // final by now — every check that can still turn a run into a
+                        // failure (version mismatch, rename, missing entry, trial boot)
+                        // has run, so a rejected update never moves the date.
+                        if (ok)
+                            recordUpdated(activeProfileDir, [name]);
                         logEvent(ok || cancelled ? 'info' : 'error', 'update', `${name} -> ${target} exit=${String(result.exitCode)}${result.timedOut ? ' TIMEOUT' : ''}${cancelled ? ' CANCELLED' : ''}${stale ? ` STALE(${staleReason ?? 'unknown'})` : ''}${ok || cancelled ? '' : ` err=${failureDetail(result)}`}`);
+                        // The run this update just made is what taught the market which
+                        // release is in the way (#1252): say it by name, with the time.
+                        const learnedBlocker = !ok && !cancelled && pnpmRefusedYoungRelease(result)
+                            ? headlineBlocker(activeReleaseBlockers(activeProfileDir))
+                            : null;
                         // A user-cancelled run is a quiet outcome, not an error.
                         sendJson(response, ok || cancelled ? 200 : result.busy === true ? 409 : 502, {
                             ok,
@@ -6291,7 +8270,15 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // The host's own refusal code when it stopped before pnpm
                             // (#909): `market-self-update` tells a client that the button
                             // cannot work on this host, not that the update was broken.
-                            failureCode: versionFailureCode ?? result.refusalCode ?? undefined,
+                            // Desktop wraps any failed pnpm command as `operation-error`, so
+                            // let a learned profile release blocker (#1252, #1323) surface as
+                            // `PROFILE_RELEASE_BLOCKED` ahead of that generic wrapper.
+                            failureCode: versionFailureCode
+                                ?? (result.needsRestart === true ? 'RESTART_REQUIRED' : undefined)
+                                ?? (learnedBlocker !== null && (result.refusalCode === undefined || result.refusalCode === 'operation-error')
+                                    ? 'PROFILE_RELEASE_BLOCKED'
+                                    : result.refusalCode),
+                            ...(learnedBlocker === null ? {} : { profileBlocked: { name: learnedBlocker.name, version: learnedBlocker.version, readyAt: learnedBlocker.readyAt } }),
                             renamedTo: renamedTo ?? undefined,
                             removedDeclaration: removedDeclaration ?? undefined,
                             // #1047: no version could be pinned, so this is the one pnpm
@@ -6332,6 +8319,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         host.logger?.warn(`[dsh-market] update failed: ${message}`);
                     logEvent('error', 'update', `route error: ${message}`);
                     sendJson(response, 500, { error: message });
+                }
+                finally {
+                    if (switchedCheckout !== undefined)
+                        startCheckoutRepair(switchedCheckout);
                 }
             },
         })),
@@ -6391,7 +8382,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const wanted = asChannel(body.channel);
                     if (wanted === null) {
                         sendJson(response, 400, { error: 'channel must be "stable", "beta" or "dev"' });
@@ -6436,7 +8430,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const wanted = asRegion(body.region);
                     if (wanted === null) {
                         sendJson(response, 400, { error: 'region must be "global" or "china"' });
@@ -6479,7 +8476,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             handler: async (request, response) => {
                 if (request.method === 'GET') {
                     sendJson(response, 200, {
-                        enabled: marketState.sidebarEntry === true,
+                        // Shown unless turned off (the default changed from off to on).
+                        enabled: marketState.sidebarEntry !== false,
                         // Absent means nobody has ever chosen. On a host with no settings
                         // page the row is then shown by default, because it is the only
                         // way into the market (#846).
@@ -6497,7 +8495,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     if (typeof body.enabled !== 'boolean') {
                         sendJson(response, 400, { error: 'enabled must be true or false' });
                         return;
@@ -6542,7 +8543,13 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             handler: async (request, response) => {
                 if (request.method === 'GET') {
                     const doors = entryDoors();
-                    sendJson(response, 200, { settingsSection: doors.settingsSection, pluginsTab: doors.pluginsTab });
+                    sendJson(response, 200, {
+                        settingsSection: doors.settingsSection,
+                        pluginsTab: doors.pluginsTab,
+                        // Unchosen, the browser still shows the settings entry when it is
+                        // the host's only door.
+                        settingsSectionChosen: typeof marketState.settingsSection === 'boolean',
+                    });
                     return;
                 }
                 if (request.method !== 'POST') {
@@ -6555,7 +8562,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const hasSection = body !== null && body.settingsSection !== undefined;
                     const hasTab = body !== null && body.pluginsTab !== undefined;
                     if (!hasSection && !hasTab) {
@@ -6620,7 +8630,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const wanted = body.proxy === null ? null : normalizeGithubProxy(body.proxy);
                     if (body.proxy !== null && wanted === null) {
                         sendJson(response, 400, {
@@ -6666,7 +8679,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     // single maximum-length value plus its JSON wrapper could never be
                     // sent — the sanitizer's cap and the transport's cap have to be
                     // different sizes for either to mean anything (#527 review).
-                    const body = (await readJsonBody(request, 256 * 1024));
+                    const read = await readAdmittedJsonBody(request, response, { maxBytes: 256 * 1024 });
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     if (body.buildEnv === null || typeof body.buildEnv !== 'object' || Array.isArray(body.buildEnv)) {
                         sendJson(response, 400, {
                             error: 'buildEnv must be a KEY/value 对象（空对象表示清除）/ buildEnv must be a KEY/value object (an empty object clears it)',
@@ -6716,7 +8732,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'install', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         // An explicit flag, not merely reaching the endpoint: this is the
                         // one route whose accidental success cannot be undone from the UI
                         // that would have undone it.
@@ -6762,7 +8781,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             for (const name of disabled) {
                                 const ids = rowIdsForPackage(host, activeProfileDir, name);
                                 if (ids.length > 0) {
-                                    const cleanedIds = removeRowBlocks(userPatchPath, ids);
+                                    const cleanedIds = removeRowBlocks(userPatchPath, ids, name);
                                     if (!cleanedIds.ok)
                                         logEvent('warn', 'patch', `patch rows could not be cleared — ${cleanedIds.reason}`);
                                     restored.push(name);
@@ -6800,6 +8819,56 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 catch (error) {
                     sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+                }
+            },
+        }),
+        registerRoute({
+            kind: 'exact',
+            path: '/dsh-market/reload-self',
+            handler: async (request, response) => {
+                if (request.method !== 'POST') {
+                    response.writeHead(405, { allow: 'POST' });
+                    response.end();
+                    return;
+                }
+                if (!sameOrigin(request)) {
+                    sendJson(response, 403, { error: 'untrusted origin' });
+                    return;
+                }
+                if (restarting) {
+                    sendJson(response, 409, { busy: true, error: 'restart already scheduled' });
+                    return;
+                }
+                try {
+                    // Under the same lock as every other change: a swap ends the instance
+                    // that would have finished a running install, so none may be running,
+                    // and none may start while it happens. A second request answers 409.
+                    const outcome = await withMutationLock(response, 'write', async () => {
+                        const name = selfPackageName();
+                        swappingSelf = true;
+                        try {
+                            return await reloadSelf({
+                                hmr: hostHmr,
+                                runningVersion: marketVersion(),
+                                installedVersion: () => name === null ? null : readInstalledVersion(config.profile, name, activeProfileDir),
+                                packageDir: () => join(activeProfileDir, 'node_modules', name ?? 'dshmarket'),
+                                instanceId: instanceClaim?.id ?? '',
+                                log: (level, detail) => logEvent(level, 'reload', detail),
+                            });
+                        }
+                        finally {
+                            swappingSelf = false;
+                        }
+                    });
+                    if (outcome === null)
+                        return;
+                    const reply = selfReloadReply(outcome);
+                    sendJson(response, reply.status, reply.body);
+                }
+                catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    logEvent('error', 'reload', `route error: ${message}`);
+                    sendJson(response, 500, { ok: false, error: message });
                 }
             },
         }),
@@ -6890,7 +8959,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         return at > 0 ? name.slice(0, at) : name;
                     };
                     const PKG_RE = /^(@[A-Za-z0-9-~][A-Za-z0-9._~-]*\/)?[A-Za-z0-9-~][A-Za-z0-9._~-]*$/;
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const requested = (Array.isArray(body.packages) ? body.packages.map(String).map(stripVersion) : [])
                         .filter(name => PKG_RE.test(name));
                     const installed = requested
@@ -7045,15 +9117,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     sendJson(response, 403, { error: 'untrusted origin' });
                     return;
                 }
-                let operationId = '';
-                try {
-                    const body = await readJsonBody(request);
-                    if (typeof body.operationId === 'string')
-                        operationId = body.operationId;
-                }
-                catch {
-                    // The existing cancel-active callers post an empty body.
-                }
+                const read = await readAdmittedJsonBody(request, response, {
+                    allowEmpty: true,
+                    invalidAsNull: true,
+                });
+                if (!read.ok)
+                    return;
+                const body = read.value;
+                const operationId = body !== null && typeof body === 'object' && typeof body.operationId === 'string'
+                    ? body.operationId
+                    : '';
                 if (operationId !== '') {
                     if (!drainCoordinator.cancel(operationId)) {
                         sendJson(response, 400, { error: 'no deferred operation with that id' });
@@ -7086,7 +9159,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                     return;
                 }
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const name = typeof body.name === 'string' ? body.name : '';
                     if (drainCallOf(request) === undefined && body.busyPolicy === 'drain') {
                         await handleDrainRequest(response, request, 'uninstall', body, name);
@@ -7252,6 +9328,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // from disk truth) — the host node_modules bridge the boot
                             // projection left for this package must not outlive it.
                             removeDanglingHostBridge(name, activeProfileDir, config.dshInstallDir ?? findDshInstallDir());
+                            // #1191: a `link:` install leaves its junction behind on Windows, and the
+                            // next install of the same name then fails renaming over it.
+                            removeLeftoverProfileLink(config.profile, name, activeProfileDir);
                             // A host that owns the composition replays it: asking first is
                             // what keeps the market from looking for an entry it never
                             // created, and then telling the user to restart about a plugin
@@ -7289,7 +9368,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // Patch-layer rows must not survive the remove either: a
                             // `- id: X` + `disabled: true` row for a package that no longer
                             // mounts is a boot-time orphan (port of dsh-plugin-hub).
-                            const cleanedOwned = removeRowBlocks(userPatchPath, ownedRows);
+                            const cleanedOwned = removeRowBlocks(userPatchPath, ownedRows, name);
                             if (!cleanedOwned.ok)
                                 logEvent('warn', 'uninstall', `patch rows could not be cleared — ${cleanedOwned.reason}`);
                             // Either way the record is settled: cleaned means nothing is
@@ -7297,12 +9376,44 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             // turned into a silent retry loop on every start.
                             else
                                 rowJournal.finish(config.profile, name);
+                            // When the host runs its own profile HMR watcher, wait for it to
+                            // drop the uninstalled bundle's loader entry (and evict its ESM
+                            // modules) before returning. Returning while chokidar is still in
+                            // its write-finish debounce lets an immediate reinstall coalesce
+                            // the remove+add into a no-op, leaving the disabled entry behind
+                            // and preventing the reinstalled version from loading (#1317).
+                            if (!hostActivation) {
+                                const ownedSet = new Set(ownedRows);
+                                const hasHostLoaderEntry = () => [...host.loader.entries()].some(entry => {
+                                    const id = loaderEntryId(entry);
+                                    const bare = id.split(':').pop() ?? id;
+                                    if (bare.startsWith('mkt-'))
+                                        return false;
+                                    const entryName = entry.options.name;
+                                    if (typeof entryName === 'string' && (entryName === name || packageOfEntryName(entryName) === name))
+                                        return true;
+                                    return ownedSet.has(bare);
+                                });
+                                const replayWaitMs = hasHostLoaderEntry()
+                                    ? (config.hostReplayWaitMs ?? (liveNames().has(PROFILE_HMR_ENTRY) ? PROFILE_HMR_REPLAY_WAIT_MS : 0))
+                                    : 0;
+                                if (replayWaitMs > 0) {
+                                    const waitUntil = Date.now() + replayWaitMs;
+                                    while (hasHostLoaderEntry() && Date.now() < waitUntil && !disposed) {
+                                        await new Promise(resolve => setTimeout(resolve, 250));
+                                    }
+                                }
+                            }
                             // The disable list must not keep a removed plugin: a later
                             // reinstall starts enabled. Group memberships follow the same
                             // rule so no group toggle ever targets a ghost member.
                             disabled.delete(name);
                             removeFromGroups({ groups, groupOrder }, name);
                             writeMarketState(activeProfileDir, { disabled, groups, groupOrder });
+                            // A removed package's stamps must not outlive it (#1142): a
+                            // later reinstall is a new install, and keeping the old date
+                            // would make the list claim a history the profile no longer has.
+                            forgetInstalled(activeProfileDir, name);
                             // #1093: pnpm writes a `minimumReleaseAgeExclude` row when it
                             // installs a version still inside the wait window, and removing
                             // the dependency never touches that file. Left behind, the row
@@ -7376,7 +9487,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 }
                 try {
                     await withMutationLock(response, 'install', async () => {
-                        const body = (await readJsonBody(request));
+                        const read = await readAdmittedJsonBody(request, response);
+                        if (!read.ok)
+                            return;
+                        const body = read.value;
                         const id = typeof body.rollbackId === 'string' ? body.rollbackId : '';
                         const pending = pendingRollbacks.get(id);
                         if (pending === undefined) {
@@ -7458,7 +9572,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                 // Set once the package is on disk, so a failure after that point is not reported as a failed install.
                 let installLanded = false;
                 try {
-                    const body = (await readJsonBody(request));
+                    const read = await readAdmittedJsonBody(request, response);
+                    if (!read.ok)
+                        return;
+                    const body = read.value;
                     const drainCall = drainCallOf(request);
                     if (drainCall === undefined && body.busyPolicy === 'drain') {
                         const requestedUrl = typeof body.url === 'string' ? body.url : '';
@@ -7471,7 +9588,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // A release the user picked from the refusal dialog's own search
                         // (#581): it was confirmed compatible by /dsh-market/find-compatible,
                         // so it is pinned below instead of resolving `latest` again.
-                        const requestedVersion = typeof body.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(body.version)
+                        let requestedVersion = typeof body.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(body.version)
                             ? body.version
                             : null;
                         const registry = await loadRegistry();
@@ -7481,6 +9598,20 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             sendJson(response, 400, { error: 'plugin is not in the curated registry' });
                             return;
                         }
+                        // The list above is already narrowed by the policy's `allow`/`deny`;
+                        // asked again here so this route does not depend on that happening
+                        // upstream (the check that matters is the one next to the install).
+                        const installPolicy = getPolicy();
+                        if (!entryAllowed(entry, installPolicy.allow, installPolicy.deny)) {
+                            logEvent('warn', 'install-rejected', `not allowed by policy: ${entry.name}`);
+                            sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' });
+                            return;
+                        }
+                        // The organization fixed this package's version: that exact release
+                        // installs, whatever the page asked for.
+                        const orgPin = typeof entry.npm === 'string' ? pinnedVersion(entry.npm) : undefined;
+                        if (orgPin !== undefined)
+                            requestedVersion = orgPin;
                         const plainTarget = installTargetFor(entry);
                         if (plainTarget === null) {
                             sendJson(response, 400, { error: 'unsupported source url' });
@@ -7513,6 +9644,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         if (pinnedTarget !== plainTarget) {
                             logEvent('info', 'install', `${entry.name}: pinned to the registry's latest, ${registryLatest}, so pnpm's fresh-release hold cannot substitute an older version silently`);
                         }
+                        else if (requestedVersion === null && NPM_NAME_RE.test(plainTarget)) {
+                            // The bare name goes to pnpm, whose release-age hold may pick an older mature version than
+                            // the one the catalog shows (#1306). Say so in the log, or the install cannot be explained.
+                            logEvent('warn', 'install', `${entry.name}: could not read the registry's latest (${registryLatest === null ? 'no answer' : `unusable value ${registryLatest}`}), so pnpm resolves the bare name and may install an older version than the catalog lists`);
+                        }
                         // Resolve GitHub HEAD through the region's available routes, then
                         // let pnpm fetch the canonical commit-pinned target.
                         // Applied HERE, before the guards below, so every step downstream
@@ -7526,7 +9662,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // bare `github:` shortcut to pnpm. A deferred drain operation
                         // still needs the commit it was approved against.
                         if (drainCall !== undefined && (drainCall.role === 'probe' || drainCall.expected !== null)) {
-                            target = await pinDrainGithubTarget(target, region);
+                            target = await pinGithubTarget(target, region);
                         }
                         // Duplicate guard (#27): the same plugin listed under another name
                         // (an alias entry pointing at the same repo) must never install
@@ -7632,6 +9768,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                         // re-read `latest`'s manifest and refuse the very version the
                         // dialog just found for this host — a loop with the user in it.
                         if (npmName !== null && await refuseHostIncompatible(npmName, entry.name, requestedVersion, force, response, region, 'install-compat'))
+                            return;
+                        if (await refuseWorkspaceRoot(target, entry.name, response))
                             return;
                         const beforeSpecs = readInstalled(config.profile, activeProfileDir);
                         const before = new Set(Object.keys(beforeSpecs));
@@ -7781,6 +9919,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 if (lockfileBefore.ok)
                                     restoreProfileLockfile(lockfileBefore.snapshot);
                                 target = await acceleratedTarget(sourceTarget, region);
+                                if (await refuseWorkspaceRoot(target, entry.name, response))
+                                    return;
                                 if (!assertDrainMutation(request, response))
                                     return;
                                 result = await runPlugin(config.profile, ['add', target]);
@@ -7859,6 +9999,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                             const added = Object.keys(installed).filter(name => !before.has(name));
                             addedPackages = added;
                             if (added.length > 0) {
+                                // When the market installed them (#1142): the only moment it
+                                // knows a real install time, since nothing on disk carries
+                                // one (`node_modules` mtime is rewritten by pnpm).
+                                recordInstalled(activeProfileDir, added);
                                 // Fresh installs start enabled: drop any stale disable flag
                                 // (e.g. reinstall after an uninstall while this process kept
                                 // running) and persist before the activation loop.
@@ -7867,6 +10011,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 writeMarketState(activeProfileDir, { disabled, groups, groupOrder });
                                 // Theme installs auto-activate (and deactivate the previous
                                 // theme) so the result is visible right after the refresh.
+                                const themeFailures = new Map();
                                 if (hostActivation) {
                                     // The host's watcher owns the entire composition. Waiting
                                     // for its replay gives the market a real live/fail verdict
@@ -7934,7 +10079,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                             }
                                         }
                                         else if (!adopted) {
-                                            live = await themes.activateTheme(name);
+                                            const result = await themes.activateTheme(name);
+                                            live = result.ok;
+                                            if (result.reason !== undefined)
+                                                themeFailures.set(name, result.reason);
                                         }
                                         if (!live)
                                             hot = false;
@@ -7946,7 +10094,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                                 // cannot disagree with it within one request.
                                 const hostFacts = defaultHostRuntimeFacts(activeProfileDir);
                                 for (const name of added) {
-                                    activation[name] = verifyActivation(config.profile, name, live, activeProfileDir, disabled.has(name), hostFacts);
+                                    const result = verifyActivation(config.profile, name, live, activeProfileDir, disabled.has(name), hostFacts);
+                                    const failure = themeFailures.get(name);
+                                    activation[name] = failure === undefined
+                                        ? result
+                                        : { ...result, state: 'failed', hot: false, reasons: [failure] };
                                 }
                             }
                         }
@@ -8116,8 +10268,34 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
             },
         })),
     ];
-    return () => {
+    let disposers;
+    try {
+        disposers = buildRouteTable();
+    }
+    catch (error) {
+        // A path another plugin already owns throws out of `webServer.register`.
+        // Without this, the routes registered before it stay live on the host
+        // after the market is stopped (answering 401 instead of 404), and the
+        // next start collides with the market's own leftovers — only a host
+        // restart cleared it (#1309).
+        for (const dispose of [...settledRoutes].reverse())
+            dispose();
+        throw error;
+    }
+    startCheckoutRepair();
+    const stopHeartbeat = startHeartbeat(telemetryOptions);
+    instanceClaim = claimInstance(marketVersion());
+    return async () => {
         disposed = true;
+        instanceClaim?.release();
+        if (swappingSelf)
+            forgetMarketVersion();
+        resetHotState();
+        stopHeartbeat();
+        checkoutRepairRound = undefined;
+        if (checkoutRepairTimer !== undefined)
+            clearTimeout(checkoutRepairTimer);
+        updateNotifications.dispose();
         // Release Agent maintenance holds before the routes disappear. This is the
         // disposer half of the single-finally + disposer guarantee (#411): an
         // unloaded market must never leave an Agent parked behind a hold.
@@ -8126,5 +10304,6 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
         configurePersistentLog(null);
         for (const dispose of disposers)
             dispose();
+        await Promise.all([discoveryManifests.dispose(), githubDiscoveryManifests.dispose()]);
     };
 }

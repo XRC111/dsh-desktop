@@ -4,14 +4,16 @@
  * update staleness detection. Every function takes the plugin runner as a
  * parameter so tests can substitute a recording fake.
  */
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, rmSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { findDshInstallDir } from './dsh-install.js';
 import { classifyPnpmFailure, HOST_NAMESPACE_RE } from './pnpm-compat.js';
 import { conflictingEntryIds, dropFromManifest, hasDshManifest, hasLoadableEntry, mergeDuplicateReleaseAgeExcludes, pluginSubdirs, profileDir, readGitResolutionCommit, readInstalled, readInstalledVersion, readLockCommits, readManifestDeps, readProfileBundles, dropUnparseableBuildKeys } from './profile.js';
 import { logEvent } from './log.js';
+import { clearReleaseBlockers, headlineBlocker, inferDriftedReleaseBlockers, parseReleaseAgeBlockers, recordReleaseBlockers } from './release-blockers.js';
 import { registryNameOf } from './official-desktop.js';
-import { hostedRepoKey } from './sources.js';
+import { hostedRepoKey, NPM_NAME_RE } from './sources.js';
 import { cleanOrphanedIgnored, cleanOrphanedStore } from './store.js';
 /**
  * One-shot bypass for pnpm's fresh-release hold; scoped to a single command.
@@ -119,11 +121,14 @@ export function isUnpublishedHostPeer(pkg, profile, explicitDir) {
  */
 export async function withHoistRecovery(run, profile, pluginArgs, profileDirectory, options = {}) {
     const marketFlags = options.marketFlags !== false;
+    /** The release-age bypass ran, so a success proves nothing about the lockfile (#1252). */
+    let bypassed = pluginArgs.includes(RELEASE_AGE_OVERRIDE);
     // An already verified mature update must not rewrite the user's workspace
     // policy as a side effect of market-level recovery (#991).
     const repairProfilePolicy = options.preserveProfilePolicy !== true;
     /** The option a recovery step needed and this host does not accept (#732). */
     let unavailableOption = null;
+    let ageHeldByPolicy = false;
     // Before the FIRST run, not after a failure: the shadowed duplicate rule
     // (#732) hurts pnpm while it RESOLVES the dependency graph, so merging it
     // first is what keeps the command from failing at all — and it costs one
@@ -137,6 +142,8 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
         }
     }
     let result = await run(profile, pluginArgs);
+    if (result.repairOnRestart === true)
+        return result;
     const ok = (r) => r.exitCode === 0 && !r.timedOut && !r.cancelled;
     // A shadowed rule written DURING the run is its own evidence (#732). The
     // file was merged just before the run, so a duplicate now means pnpm — or
@@ -180,6 +187,8 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
                 // --no-frozen-lockfile: the market runs pnpm with CI=true (TTY hangs),
                 // where a lockfile written by the old major would otherwise be refused.
                 const rebuild = await run(profile, ['install', '--no-frozen-lockfile']);
+                if (rebuild.repairOnRestart === true)
+                    return rebuild;
                 if (ok(rebuild))
                     result = await run(profile, pluginArgs);
             }
@@ -199,6 +208,9 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             else if (options.releaseAgeBypass === false || options.preserveProfilePolicy === true) {
                 // Fresh installs (#594) and mature updates/recovery (#991) never
                 // bypass age enforcement. Preserve the native failure and policy.
+                // The classifier's text still says the market retried, and here it
+                // did not: the note below takes that sentence back (#1323).
+                ageHeldByPolicy = true;
             }
             else if (!marketFlags) {
                 unavailableOption = RELEASE_AGE_OVERRIDE;
@@ -208,6 +220,7 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             }
             else {
                 logEvent('warn', 'install', `a too-young release blocks pnpm's lockfile verification (#39) — retrying once with ${RELEASE_AGE_OVERRIDE}`);
+                bypassed = true;
                 result = await run(profile, [pluginArgs[0], RELEASE_AGE_OVERRIDE, ...pluginArgs.slice(1)]);
             }
         }
@@ -246,7 +259,7 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             result = await run(profile, pluginArgs);
         }
         else if (failure?.code === 'transient-network'
-            && (pluginArgs[0] === 'add' || pluginArgs[0] === 'remove')) {
+            && (pluginArgs[0] === 'add' || pluginArgs[0] === 'remove' || pluginArgs[0] === 'update')) {
             // #83: pnpm replays the whole tree, so any existing dependency's
             // momentary network hiccup fails the run — and a plain retry succeeds.
             // Do that retry ourselves instead of reporting a false failure.
@@ -277,6 +290,8 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             }
         }
     }
+    if (result.repairOnRestart === true)
+        return result;
     if (!ok(result) && !result.cancelled) {
         // A failed, timed-out, or killed run never finishes pnpm's staging, so
         // its store tmp dirs (the WHOLE repo tarball for github: sources) are
@@ -345,7 +360,8 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             };
         }
     }
-    if (unavailableOption !== null && !ok(result) && !result.cancelled) {
+    const learned = await learnReleaseBlockers(profile, profileDirectory, pluginArgs, result, bypassed);
+    if ((unavailableOption !== null || ageHeldByPolicy) && !ok(result) && !result.cancelled) {
         // #732: this step was skipped because the host runs pnpm itself and takes
         // no options from us — but the classified message above says the market
         // retried. Say that it did not, or the user reads a retry that never
@@ -361,7 +377,9 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
         // appended above and is false on this host, and the client prefers
         // body.error / that classified half over a note tacked on afterwards.
         let note;
-        if (unavailableOption === RELEASE_AGE_OVERRIDE) {
+        if (unavailableOption === RELEASE_AGE_OVERRIDE || ageHeldByPolicy) {
+            const noRetryZh = ageHeldByPolicy ? '市场不会为这类改动临时放行新版本等待期，所以这里没有自动重试' : '官方桌面端不接受临时放行，所以这里没有自动重试';
+            const noRetryEn = ageHeldByPolicy ? 'the market does not lift the fresh-release wait for this kind of change, so no automatic retry happens here' : 'The official desktop app takes no one-shot bypass, so no automatic retry happens here';
             const classified = classifyPnpmFailure(`${result.stderr}\n${result.stdout}`, result.exitCode);
             if (classified?.code === 'release-age-violation') {
                 const cut = result.stderr.lastIndexOf(classified.message);
@@ -371,9 +389,9 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             }
             const windowMs = readMinimumReleaseAgeMs(profile, profileDirectory);
             const captured = `${result.stderr}\n${result.stdout}`;
-            const remaining = windowMs === null
-                ? null
-                : remainingReleaseAgeWait(captured, Date.now(), windowMs);
+            const inferredBlocker = learned?.inferredFromDrift === true ? learned.blocker : null;
+            const remaining = (windowMs === null ? null : remainingReleaseAgeWait(captured, Date.now(), windowMs))
+                ?? (inferredBlocker?.readyAt != null ? Math.max(0, Date.parse(inferredBlocker.readyAt) - Date.now()) : null);
             const wait = remaining === null ? { zh: '', en: '' } : formatRemainingReleaseAgeWait(remaining);
             // #944: pnpm verifies the WHOLE lockfile, so the entry it refuses need
             // not be the one this command asked for. When it names a different
@@ -387,10 +405,13 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
             const targetName = registryNameOf(target) ?? target;
             const refused = refusedReleaseAgePackage(captured);
             if (refused !== null && targetName !== '' && refused.name !== targetName) {
-                note = `拦住你的是 ${refused.name}@${refused.version}，不是你要装的这个插件：pnpm 在改动前校验整个 lockfile，而这个版本还在本机的新版本等待期内（#944）。官方桌面端不接受临时放行，所以这里没有自动重试。**等 ${refused.name}@${refused.version} 过了等待期再更新一次即可**${wait.zh}；想现在就装，在 profile 的 pnpm-workspace.yaml 里 minimumReleaseAgeExclude 中**这个名字的那一行**（没有就新增一行）追加 \` || ${refused.version}\`——带引号的行要加在引号里面。不要另开一行同名规则：pnpm 只读第一条（#883）。 / What is holding you is ${refused.name}@${refused.version}, not the plugin you asked to install: pnpm verifies the whole lockfile before any change, and that version is still inside this machine's fresh-release wait (#944). The official desktop app takes no one-shot bypass, so no automatic retry happens here. **Update again once ${refused.name}@${refused.version} is past the wait**${wait.en}; to install right now, append \` || ${refused.version}\` to the row for \`${refused.name}\` under minimumReleaseAgeExclude in the profile's pnpm-workspace.yaml — inside the quotes when the row is quoted, and in a new row only if none exists. Do not add a second row for the same name: pnpm reads only the first (#883).`;
+                note = `拦住你的是 ${refused.name}@${refused.version}，不是你要装的这个插件：pnpm 在改动前校验整个 lockfile，而这个版本还在本机的新版本等待期内（#944）。${noRetryZh}。**等 ${refused.name}@${refused.version} 过了等待期再更新一次即可**${wait.zh}；想现在就装，在 profile 的 pnpm-workspace.yaml 里 minimumReleaseAgeExclude 中**这个名字的那一行**（没有就新增一行）追加 \` || ${refused.version}\`——带引号的行要加在引号里面。不要另开一行同名规则：pnpm 只读第一条（#883）。 / What is holding you is ${refused.name}@${refused.version}, not the plugin you asked to install: pnpm verifies the whole lockfile before any change, and that version is still inside this machine's fresh-release wait (#944). ${noRetryEn}. **Update again once ${refused.name}@${refused.version} is past the wait**${wait.en}; to install right now, append \` || ${refused.version}\` to the row for \`${refused.name}\` under minimumReleaseAgeExclude in the profile's pnpm-workspace.yaml — inside the quotes when the row is quoted, and in a new row only if none exists. Do not add a second row for the same name: pnpm reads only the first (#883).`;
+            }
+            else if (refused === null && inferredBlocker !== null && targetName !== '' && inferredBlocker.name !== targetName) {
+                note = `拦住你的是 ${inferredBlocker.name}@${inferredBlocker.version}，不是你要装的这个插件：profile 的 package.json 与 pnpm-lock.yaml 不一致，pnpm 重新解析该版本时命中了本机的新版本等待期（#1323）。${noRetryZh}。**等 ${inferredBlocker.name}@${inferredBlocker.version} 过了等待期再更新一次即可**${wait.zh}；也可以先把 package.json 改回与 pnpm-lock.yaml 一致，或在 pnpm-workspace.yaml 的 minimumReleaseAgeExclude 中为它添加临时豁免。 / What is holding you is ${inferredBlocker.name}@${inferredBlocker.version}, not the plugin you asked to install: package.json drifted from pnpm-lock.yaml in this profile, and re-resolving that version tripped this machine's fresh-release wait (#1323). ${noRetryEn}. **Update again once ${inferredBlocker.name}@${inferredBlocker.version} is past the wait**${wait.en}; or align package.json back with pnpm-lock.yaml, or add a temporary minimumReleaseAgeExclude entry in pnpm-workspace.yaml.`;
             }
             else {
-                note = `这个插件的新版本比本机的新版本等待期还新，所以现在装不了（改别的插件也会被拦住）。官方桌面端不接受临时放行，所以这里没有自动重试。**等这个版本过了等待期再更新一次即可**${wait.zh}。过了等待期后再在市场点一次更新。 / The plugin's new version is younger than this machine's fresh-release wait, so the install was refused (a change to another plugin too). The official desktop app takes no one-shot bypass, so no automatic retry happens here. **Update again once the version is past the wait**${wait.en}. Try the market update again after the wait.`;
+                note = `这个插件的新版本比本机的新版本等待期还新，所以现在装不了（改别的插件也会被拦住）。${noRetryZh}。**等这个版本过了等待期再更新一次即可**${wait.zh}。过了等待期后再在市场点一次更新。 / The plugin's new version is younger than this machine's fresh-release wait, so the install was refused (a change to another plugin too). ${noRetryEn}. **Update again once the version is past the wait**${wait.en}. Try the market update again after the wait.`;
             }
         }
         else {
@@ -424,6 +445,45 @@ export async function withHoistRecovery(run, profile, pluginArgs, profileDirecto
     }
     catch { /* cleanup must never fail the install */ }
     return result;
+}
+/**
+ * Keep what the last run taught about the profile's young lockfile or drifted
+ * manifest entries (#1252, #1323): a refusal names them (or infers them from
+ * manifest/lockfile drift when pnpm's unhandled policy violation prints none),
+ * and a success without the bypass proves there are none. Must never fail the
+ * user's command.
+ */
+async function learnReleaseBlockers(profile, profileDirectory, pluginArgs, result, bypassed) {
+    try {
+        const verb = pluginArgs.find(argument => !argument.startsWith('-'));
+        const mutates = verb === 'add' || verb === 'remove' || verb === 'install' || verb === 'update';
+        if (!mutates || result.cancelled)
+            return null;
+        const dir = profileDir(profile, profileDirectory);
+        if (result.exitCode === 0 && !result.timedOut) {
+            if (!bypassed)
+                clearReleaseBlockers(dir);
+            return null;
+        }
+        const output = `${result.stderr}\n${result.stdout}`;
+        if (classifyPnpmFailure(output, result.exitCode, { profileDirectory })?.code !== 'release-age-violation')
+            return null;
+        const windowMs = readMinimumReleaseAgeMs(profile, profileDirectory);
+        let blockers = parseReleaseAgeBlockers(output, windowMs);
+        let inferredFromDrift = false;
+        if (blockers.length === 0 && output.includes('ERR_PNPM_RESOLUTION_POLICY_VIOLATIONS_UNHANDLED')) {
+            blockers = await inferDriftedReleaseBlockers(dir, windowMs);
+            inferredFromDrift = blockers.length > 0;
+        }
+        if (blockers.length === 0)
+            return null;
+        recordReleaseBlockers(dir, blockers);
+        const source = inferredFromDrift ? 'drifted manifest entries hold' : "the profile's lockfile holds";
+        logEvent('warn', 'install', `${source} ${blockers.length} release(s) still inside the safety wait (${blockers.slice(0, 3).map(blocker => `${blocker.name}@${blocker.version}${blocker.readyAt === null ? ' (end unknown)' : ` until ${blocker.readyAt}`}`).join(', ')}) — updates are held until then (${inferredFromDrift ? '#1323' : '#1252'})`);
+        return { blocker: headlineBlocker(blockers), inferredFromDrift };
+    }
+    catch { /* bookkeeping must never fail the install */ }
+    return null;
 }
 /**
  * The tail of the diagnostics file the dsh CLI pointed at, when it pointed at
@@ -953,6 +1013,158 @@ function pointsAtProfilePackage(target, expected) {
     const right = resolve(expected);
     return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
+function assertProfileLinkParent(path) {
+    const parent = dirname(path);
+    if (!pointsAtProfilePackage(realpathSync(parent), parent)) {
+        throw new Error('the profile package directory now resolves outside its original location');
+    }
+}
+function absoluteLinkTarget(path, target) {
+    return resolve(dirname(path), normalizedLinkTarget(target));
+}
+function sameCheckoutTarget(path, actual, raw) {
+    return pointsAtProfilePackage(absoluteLinkTarget(path, actual), absoluteLinkTarget(path, raw));
+}
+function unlinkCheckoutEntry(path, entry, target) {
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    if (current?.isSymbolicLink() !== true || current.dev !== entry.dev || current.ino !== entry.ino || readlinkSync(path) !== target) {
+        throw new Error('the profile link changed while preparing the switch');
+    }
+    // unlinkSync removes the profile link, including a Windows junction.
+    unlinkSync(path);
+}
+function checkoutSlot(profileDirectory, name) {
+    if (!NPM_NAME_RE.test(name))
+        throw new Error('invalid linked profile dependency');
+    const root = realpathSync(profileDirectory);
+    const moduleRoot = join(root, 'node_modules');
+    return { root, moduleRoot, path: join(moduleRoot, name) };
+}
+/** Reconstruct a saved link using only the active profile and matching checkout. */
+export function recordedCheckoutLink(profileDirectory, name, spec, rawTarget) {
+    if (!/^link:.+/i.test(spec))
+        throw new Error('invalid linked profile dependency');
+    const { root, moduleRoot, path } = checkoutSlot(profileDirectory, name);
+    assertProfileLinkParent(path);
+    const actual = absoluteLinkTarget(path, rawTarget);
+    const recorded = spec.slice(5).replace(/^~(?=$|[\\/])/, () => homedir());
+    const expected = resolve(root, normalizedLinkTarget(recorded));
+    let matches = pointsAtProfilePackage(actual, expected);
+    if (!matches) {
+        try {
+            matches = pointsAtProfilePackage(realpathSync(actual), realpathSync(expected));
+        }
+        catch { /* no filesystem alias proves this is the recorded checkout */ }
+    }
+    if (!matches)
+        throw new Error('the profile link points to a different checkout');
+    return { path, rawTarget, moduleRoot };
+}
+/** Check the saved checkout without creating its profile link. */
+export function checkoutSourceExists(link) {
+    return statSync(absoluteLinkTarget(link.path, link.rawTarget), { throwIfNoEntry: false })?.isDirectory() === true;
+}
+/** Disconnect only the profile junction that still matches the recorded local checkout. */
+export function detachCheckoutLink(profileDirectory, name, spec, record) {
+    const { path } = checkoutSlot(profileDirectory, name);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() !== true)
+        return null;
+    const rawTarget = readlinkSync(path);
+    const link = recordedCheckoutLink(profileDirectory, name, spec, rawTarget);
+    if (!pointsAtProfilePackage(link.path, path))
+        throw new Error('the profile directory changed while preparing the switch');
+    record(link);
+    assertProfileLinkParent(path);
+    unlinkCheckoutEntry(path, entry, rawTarget);
+    return link;
+}
+function isPackageStoreLink(link) {
+    try {
+        const withinStore = relative(join(link.moduleRoot, '.pnpm'), realpathSync(link.path));
+        return withinStore !== '' && !isAbsolute(withinStore) && withinStore !== '..' && !withinStore.startsWith(`..${sep}`);
+    }
+    catch {
+        return false;
+    }
+}
+/** Recheck the slot before a pnpm recovery retry can replace it again. */
+export function keepCheckoutDetached(link) {
+    assertProfileLinkParent(link.path);
+    const entry = lstatSync(link.path, { throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() !== true)
+        return;
+    const currentTarget = readlinkSync(link.path);
+    if (sameCheckoutTarget(link.path, currentTarget, link.rawTarget)) {
+        unlinkCheckoutEntry(link.path, entry, currentTarget);
+    }
+    else if (!isPackageStoreLink(link)) {
+        throw new Error('the profile link now points to a different checkout');
+    }
+}
+/**
+ * Restore the captured checkout link without asking pnpm to touch it. On
+ * rollback a package materialized inside the profile can be staged until the
+ * link and the caller's saved manifest are restored.
+ */
+export function restoreCheckoutLink(link, replacePackage, restoreMetadata) {
+    const { path, rawTarget } = link;
+    assertProfileLinkParent(path);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() === true && sameCheckoutTarget(path, readlinkSync(path), rawTarget)) {
+        restoreMetadata();
+        return;
+    }
+    let staging;
+    let displaced;
+    let created;
+    try {
+        if (entry !== undefined) {
+            if (!replacePackage || !(entry.isDirectory() || (entry.isSymbolicLink() && isPackageStoreLink(link)))) {
+                throw new Error('another entry occupies the profile package path');
+            }
+            staging = mkdtempSync(join(dirname(path), '.dshm-restore-'));
+            displaced = join(staging, 'package');
+            renameSync(path, displaced);
+            const moved = lstatSync(displaced);
+            if (moved.dev !== entry.dev || moved.ino !== entry.ino || moved.isSymbolicLink() !== entry.isSymbolicLink()) {
+                throw new Error('the profile package changed before it could be restored');
+            }
+        }
+        if (process.platform === 'win32')
+            symlinkSync(absoluteLinkTarget(path, rawTarget), path, 'junction');
+        else
+            symlinkSync(rawTarget, path, 'dir');
+        created = lstatSync(path);
+        restoreMetadata();
+    }
+    catch (error) {
+        if (created !== undefined) {
+            const now = lstatSync(path, { throwIfNoEntry: false });
+            if (now?.isSymbolicLink() === true && now.dev === created.dev && now.ino === created.ino)
+                unlinkSync(path);
+        }
+        if (displaced !== undefined && lstatSync(displaced, { throwIfNoEntry: false }) !== undefined) {
+            // A concurrently installed entry takes precedence. Leave the displaced
+            // directory available inside the profile if the original slot is taken.
+            if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) {
+                throw new Error(`the profile package path changed; saved package is at ${displaced}`, { cause: error });
+            }
+            renameSync(displaced, path);
+        }
+        if (staging !== undefined)
+            rmSync(staging, { force: true, recursive: true });
+        throw error;
+    }
+    if (staging !== undefined) {
+        try {
+            rmSync(staging, { force: true, recursive: true });
+        }
+        catch (error) {
+            logEvent('warn', 'update-rollback', `could not clean the staged profile package at ${staging}: ${String(error)}`);
+        }
+    }
+}
 /**
  * Remove the host-side bridge link a confirmed uninstall leaves dangling
  * (#662). The official boot projects profile packages into the host
@@ -1003,6 +1215,42 @@ export function removeDanglingHostBridge(name, profileDirectory, hostDirectory) 
     }
     logEvent('info', 'uninstall', `${name}: removed the dangling host bridge the boot projection left at ${bridge}`);
     return true;
+}
+/**
+ * Remove the link a confirmed uninstall left at `node_modules/<name>` (#1191).
+ *
+ * A plugin installed from a local checkout (`link:`) is a junction or
+ * directory symlink into that checkout. The uninstall has removed the
+ * dependency from package.json and the lockfile, but on Windows the link was
+ * reported still there, and the next install of the same name (the online
+ * release) makes pnpm rename `<name>_tmp_*` over it, which Windows refuses
+ * with EPERM.
+ *
+ * Only a link is touched, and only when the manifest no longer lists
+ * `name`. `unlinkSync` also handles directory junctions in Desktop's
+ * embedded Node, which reports EISDIR for nonrecursive `rmSync`.
+ *
+ * @returns the checkout path the removed link pointed at, or null when there
+ * was nothing to remove. Never throws: the uninstall already succeeded.
+ */
+export function removeLeftoverProfileLink(profile, name, profileDirectory) {
+    const path = join(profileDirectory, 'node_modules', name);
+    try {
+        if (!lstatSync(path).isSymbolicLink())
+            return null;
+        if (readInstalled(profile, profileDirectory)[name] !== undefined)
+            return null;
+        const target = readlinkSync(path);
+        unlinkSync(path);
+        logEvent('info', 'uninstall', `${name}: removed the leftover link at node_modules/${name} (it pointed at ${target}); the checkout itself was not touched (#1191)`);
+        return target;
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT') {
+            logEvent('warn', 'uninstall', `${name}: could not remove the leftover link at node_modules/${name} — ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return null;
+    }
 }
 /**
  * Group flat `{id, owner}` conflict hits by the installed plugin that owns

@@ -11,13 +11,47 @@ import { DIST_TAG } from './channels.js';
 import { resolveHeadCommit } from './accelerate.js';
 import { inProbe } from './probe-context.js';
 import { marketFetch } from './net.js';
+import { registryFor } from './npmrc.js';
+import { getPolicy, pinnedVersion } from './policy.js';
+import { deriveHostCompatibility, manifestFacts } from './discovery-compatibility.js';
+import { isRegistryRangeSpec } from './source-migration.js';
 import { publishedReleaseUpdate } from './release-updates.js';
 import { activeRegion, githubRoutesFor, rememberGithubRoute, throughProxy } from './regions.js';
 import { isNumericReleaseAgeWindow, readMinimumReleaseAgeMs } from './install.js';
-import { isStableReleaseVersion, selectMatureUpdate, versionMaturity } from './release-candidates.js';
+import { isExactReleaseVersion, isStableReleaseVersion, selectMatureUpdate, versionMaturity } from './release-candidates.js';
 import { hasDshManifest, profileDir, readGitResolutionCommit, readInstalled, readInstalledVersion, readLockCommits, readProfileBundles } from './profile.js';
 import { userPatchPackageReferences } from './patch.js';
+import { activeReleaseBlockers, headlineBlocker } from './release-blockers.js';
 import { catalogRepoKey, gitCommitOfTarget, gitRefOfTarget, gitUploadPackUrl, hasSemverSelector, hostedRepoKey, githubCommitOfTarget, githubRefOfTarget, isGenerationLink, isGitHostedSpec, lookupRepoFromUrl, parseGitHubRemote, repoOfTarget } from './sources.js';
+/**
+ * Search a verified package history only after the ordinary update target has
+ * been proved incompatible. An unknown history is not the same as no match.
+ * Cap the search at the target already selected by release-age/channel policy;
+ * it must never turn an update into a downgrade or leave that release line.
+ */
+export function compatibleUpdateInHistory(packument, name, installed, target, registryLatest, host, stableOnly, maturity, now = Date.now()) {
+    const versions = packument?.versions;
+    if (versions === null || typeof versions !== 'object' || Array.isArray(versions)
+        || !Object.hasOwn(versions, target)
+        || (registryLatest !== null && packument['dist-tags']?.latest !== registryLatest))
+        return undefined;
+    let best = null;
+    for (const [version, manifest] of Object.entries(versions)) {
+        if (!isExactReleaseVersion(version) || !isUpgrade(installed, version) || !isUpgrade(version, target)
+            || (stableOnly && !isStableReleaseVersion(version)))
+            continue;
+        const declaredName = manifest?.name;
+        const facts = manifestFacts(manifest);
+        if ((declaredName !== undefined && declaredName !== name) || (facts.version !== null && facts.version !== version))
+            continue;
+        if (maturity !== undefined && !versionMaturity(packument, version, now, maturity).mature)
+            continue;
+        if (deriveHostCompatibility(facts, host.version, host.packages).status === 'compatible'
+            && (best === null || isUpgrade(best, version)))
+            best = version;
+    }
+    return best;
+}
 /**
  * Whether a direct dependency is a plugin the update channel can apply (#793).
  *
@@ -57,6 +91,7 @@ export function isUpdatablePlugin(activeProfileDir, name, bundles) {
 const UPDATES_TTL_MS = 30 * 60 * 1000;
 const GIT_REMOTE_HEAD_TIMEOUT_MS = 6000;
 let updatesCache = null;
+let updateCheckGeneration = 0;
 /**
  * HEAD for an arbitrary smart-HTTP git remote (Gitea, GitLab, …). Same
  * advertisement format as GitHub's info/refs; kept here so accelerate.ts
@@ -179,6 +214,7 @@ export function invalidateUpdates() {
     // because a request merely entered the queue.
     if (inProbe())
         return;
+    updateCheckGeneration += 1;
     updatesCache = null;
 }
 /**
@@ -205,11 +241,19 @@ export function setUpdateRegistry(base) {
     if (next === registryBase)
         return;
     registryBase = next;
+    updateCheckGeneration += 1;
     updatesCache = null;
 }
 /** A registry URL for `path`, on whichever registry is currently in force. */
 function npmUrl(path) {
-    return `${registryBase}/${path}`;
+    // The first segment is the encoded package name. A scope an `.npmrc` routes
+    // to a private registry is asked there, not on the region's registry.
+    let name = '';
+    try {
+        name = decodeURIComponent(path.split('/')[0] ?? '');
+    }
+    catch { /* leave the default registry */ }
+    return `${name === '' ? registryBase : registryFor(name, registryBase)}/${path}`;
 }
 /** Read observable profile policy; do not infer effective external settings. */
 function readReleaseAgeExclusions(dir, name) {
@@ -409,7 +453,15 @@ export async function readVersionMaturity(name, version, profile, activeProfileD
         reason: maturity.mature ? 'eligible' : maturity.publishedAt === null ? 'unknown-age' : 'held',
     };
 }
-async function fetchJson(url) {
+/** A registry answer the HTTP status alone explains; `/latest`'s fallback keys on it. */
+class RegistryHttpError extends Error {
+    status;
+    constructor(status) {
+        super(`HTTP ${status}`);
+        this.status = status;
+    }
+}
+async function fetchJson(url, allowNotFound = false) {
     // Through the proxy when one is configured: Node's global fetch ignores
     // HTTP_PROXY, so on a machine whose route out is a local proxy every
     // update check silently took the slow path — or none at all.
@@ -417,8 +469,10 @@ async function fetchJson(url) {
         headers: { accept: 'application/json', 'user-agent': 'dsh-market' },
         signal: AbortSignal.timeout(10_000),
     });
+    if (allowNotFound && res.status === 404)
+        return undefined;
     if (!res.ok)
-        throw new Error(`HTTP ${res.status}`);
+        throw new RegistryHttpError(res.status);
     return res.json();
 }
 /**
@@ -535,24 +589,64 @@ async function tagVersion(name, tag) {
     }
 }
 export async function fetchNpmLatest(name) {
+    // An administrator's pin IS the newest release this machine may be offered.
+    const pin = pinnedVersion(name);
+    if (pin !== undefined)
+        return pin;
+    return await fetchRegistryLatest(name);
+}
+/** A plain JSON object; null, arrays and primitives are not one. */
+function record(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+/**
+ * Statuses that mean the `/latest` shortcut itself is unavailable (or briefly
+ * rate-limited), not that the registry is down. Only those earn the bigger
+ * packument read; a 404, an auth failure, a 5xx, a timeout and a network
+ * error stay the check's own answer.
+ */
+const LATEST_FALLBACK_STATUSES = new Set([400, 405, 429, 501]);
+/**
+ * The registry's `latest` manifest: the `/latest` shortcut, or — only when the
+ * shortcut itself is unavailable — the packument's `dist-tags.latest` and that
+ * version's manifest (#932). A malformed packument answers null rather than
+ * pretending the package is unpublished.
+ */
+async function latestOrPackument(name, options = {}) {
     try {
-        const meta = (await fetchJson(npmUrl(`${encodeURIComponent(name)}/latest`)));
-        if (typeof meta.version === 'string')
-            return meta.version;
+        return (await fetchJson(npmUrl(`${encodeURIComponent(name)}/latest`), options.allowMissing));
     }
-    catch {
-        // Fall through to the full packument (#932).
+    catch (error) {
+        const fallback = options.fallbackOnAnyFailure === true
+            || (error instanceof RegistryHttpError && LATEST_FALLBACK_STATUSES.has(error.status));
+        if (!fallback)
+            throw error;
     }
-    // #932: the `/latest` shortcut can fail on its own — measured HTTP 429 from
-    // registry.npmjs.org while the full packument answered 200 with the same
-    // dist-tag. Returning null there made a fresh install fall back to the bare
-    // name, and pnpm's fresh-release hold then installed an OLDER version than
-    // the catalog and the confirmation screen had just shown. The packument is
-    // a bigger read, so it is only asked when the shortcut failed.
+    const doc = await fetchJson(npmUrl(encodeURIComponent(name)), options.allowMissing);
+    if (doc === undefined)
+        return undefined;
+    const packument = record(doc);
+    const tags = record(packument?.['dist-tags']);
+    if (packument === null || tags === null)
+        return null;
+    if (!Object.hasOwn(tags, 'latest'))
+        return undefined;
+    const tagged = tags.latest;
+    if (typeof tagged !== 'string')
+        return null;
+    const versions = record(packument.versions);
+    const manifest = versions !== null && Object.hasOwn(versions, tagged) ? record(versions[tagged]) : null;
+    // A stale per-version manifest would make the host guard judge the wrong
+    // release; the tag alone is the fact this read is after.
+    if (manifest === null || (manifest.version !== undefined && manifest.version !== tagged))
+        return { version: tagged };
+    return { ...manifest, version: tagged };
+}
+/** What the registry itself calls `latest`, whatever a pin says (the desktop path checks the registry's identity against it). */
+export async function fetchRegistryLatest(name) {
     try {
-        const doc = (await fetchJson(npmUrl(encodeURIComponent(name))));
-        const latest = doc['dist-tags']?.latest;
-        return typeof latest === 'string' ? latest : null;
+        const meta = await latestOrPackument(name, { fallbackOnAnyFailure: true });
+        return typeof meta?.version === 'string' ? meta.version : null;
     }
     catch {
         return null;
@@ -713,6 +807,22 @@ async function releaseAgeHold(name, latest, profile, activeProfileDir) {
     const until = age.at + windowMs;
     return until > Date.now() ? { until: new Date(until).toISOString(), estimated: false } : 'past';
 }
+/**
+ * Mark the updates a known profile-level blocker would turn into a failed
+ * click (#1252). Applied to what is served, not to the cached registry
+ * answer, so a blocker learned a second ago and one that just ended both show
+ * on the very next read without another round of registry traffic.
+ * @param holds - which offered updates the blocker stops; every one by default.
+ */
+export function applyProfileBlockers(statuses, activeProfileDir, now = Date.now(), holds = () => true) {
+    if (!Object.entries(statuses).some(([name, status]) => status.updateAvailable === true && holds(name)))
+        return statuses;
+    const blocker = headlineBlocker(activeReleaseBlockers(activeProfileDir, now));
+    if (blocker === null)
+        return statuses;
+    const profileBlocked = { name: blocker.name, version: blocker.version, readyAt: blocker.readyAt };
+    return Object.fromEntries(Object.entries(statuses).map(([name, status]) => [name, status.updateAvailable === true && holds(name) ? { ...status, updateAvailable: false, profileBlocked } : status]));
+}
 /** A hold expiration invalidates evidence; it cannot itself authorize an install. */
 function nextHoldRecheck(data) {
     return Math.min(...Object.values(data).flatMap(status => status.heldUpdate === undefined ? [] : [Date.parse(status.heldUpdate.until)]));
@@ -736,7 +846,7 @@ function profilePolicyFingerprint(dir) {
     }
     return hash.digest('hex');
 }
-/** Per-plugin update checks; a failed check reports no update rather than failing the listing. */
+/** Check each plugin independently so a failed lookup leaves the other results usable. */
 export async function checkUpdates(profile, force = false, explicitDir, 
 /**
  * Packages that follow a release channel instead of plain `latest`. Only
@@ -768,21 +878,36 @@ catalogNpmByRepo = new Map(),
  */
 options = {}) {
     const activeProfileDir = profileDir(profile, explicitDir);
+    const installed = readInstalled(profile, activeProfileDir);
+    const lockCommits = readLockCommits(profile, activeProfileDir);
+    const composed = new Set(readProfileBundles(activeProfileDir));
+    const installedIdentity = JSON.stringify(Object.entries(installed).sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, spec]) => [name, spec, readInstalledVersion(profile, name, activeProfileDir), readGitResolutionCommit(profile, spec, activeProfileDir)]));
+    const selfUpdateAllowed = getPolicy().selfUpdate;
     // The channel is part of the key: switching to betas has to change the
     // answer immediately, and a cache keyed on the profile alone would serve
     // the stable verdict for the rest of the TTL — reading as "the setting did
     // nothing".
-    const cacheKey = `${activeProfileDir}\u0000${options.holdYoungReleases === true ? 'hold' : 'any'}\u0000${[...channelFor].map(([n, c]) => `${n}:${c}`).sort().join(',')}\u0000${[...onlineSourceFor].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${[...catalogNpmByRepo].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${options.holdYoungReleases === true ? profilePolicyFingerprint(activeProfileDir) : ''}` + JSON.stringify([...(options.releaseSources ?? [])]);
+    const cacheKey = `${activeProfileDir}\u0000${options.holdYoungReleases === true ? 'hold' : 'any'}\u0000${selfUpdateAllowed ? 'self' : 'noself'}\u0000${[...channelFor].map(([n, c]) => `${n}:${c}`).sort().join(',')}\u0000${[...onlineSourceFor].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${[...catalogNpmByRepo].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${options.holdYoungReleases === true ? profilePolicyFingerprint(activeProfileDir) : ''}` + JSON.stringify([...(options.releaseSources ?? [])]) + installedIdentity + JSON.stringify([...lockCommits].sort())
+        + JSON.stringify(options.hostCompatibility === undefined ? null : [options.hostCompatibility.version, [...options.hostCompatibility.packages].sort()]);
     if (!force && updatesCache?.key === cacheKey && Date.now() < updatesCache.recheckAt) {
         return updatesCache.data;
     }
-    const installed = readInstalled(profile, activeProfileDir);
-    const lockCommits = readLockCommits(profile, activeProfileDir);
+    const generation = ++updateCheckGeneration;
     const result = {};
     let nextCandidateMaturityAt = Infinity;
     await Promise.all(Object.entries(installed).map(async ([name, spec]) => {
         const version = readInstalledVersion(profile, name, activeProfileDir);
         const normalizedSpec = spec.toLowerCase();
+        if (!selfUpdateAllowed && (name === 'dshmarket' || name === 'dsh-market')) {
+            const kind = normalizedSpec.startsWith('link:')
+                ? (isGenerationLink(spec) ? 'generation' : 'linked')
+                : normalizedSpec.startsWith('file:')
+                    ? 'linked'
+                    : (spec.startsWith('github:') || isGitHostedSpec(spec)) ? 'github' : 'npm';
+            result[name] = { kind, version, current: version, latest: null, updateAvailable: false };
+            return;
+        }
         if (normalizedSpec.startsWith('file:')) {
             const onlineSource = onlineSourceFor.get(name);
             if (onlineSource !== undefined) {
@@ -795,6 +920,7 @@ options = {}) {
                 result[name] = {
                     kind: 'linked', version, current: version, latest,
                     updateAvailable: upgrade && !held,
+                    ...(latest === null ? { checkFailed: true, checkError: 'unavailable' } : {}),
                     ...(held ? { heldUpdate: { latest: latest, until: hold.until, ...(hold.estimated ? { estimated: true } : {}) } } : {}),
                     ...(upgrade ? { restoreRequired: true } : {}),
                 };
@@ -823,6 +949,7 @@ options = {}) {
                     kind: 'generation', version, current: version,
                     latest: isUpgrade(version, newest) ? newest : null,
                     updateAvailable: false,
+                    ...(onlineSource !== undefined && newest === null ? { checkFailed: true, checkError: 'unavailable' } : {}),
                 };
                 return;
             }
@@ -841,7 +968,12 @@ options = {}) {
                 // A proxied legacy URL or exact `github:#sha` carries its pin in the
                 // spec; a mutable `github:` shortcut keeps it in the lockfile. Prefer
                 // the spec because it is authoritative even if the lockfile is stale.
-                const current = githubCommitOfTarget(spec) ?? lockCommits.get(`github.com/${repo}`) ?? null;
+                // The lockfile's own entry for the spec comes before the repository
+                // map: that map keeps one commit per repository, so a `#path:`
+                // subpackage would read whichever sibling pnpm listed last (#1296).
+                const current = githubCommitOfTarget(spec)
+                    ?? readGitResolutionCommit(profile, spec, activeProfileDir)
+                    ?? lockCommits.get(`github.com/${repo}`) ?? null;
                 // git's own ref advertisement, NOT api.github.com/repos/…/commits.
                 // The REST API allows 60 requests an hour per IP unauthenticated,
                 // shared across every plugin AND every check — a handful of
@@ -861,6 +993,7 @@ options = {}) {
                 result[name] = {
                     kind: 'github', version, current, latest,
                     updateAvailable: byVersion ?? (current !== null && latest !== null && current !== latest),
+                    ...(latest === null && byVersion === null ? { checkFailed: true, checkError: 'unavailable' } : {}),
                     ...(byVersion === false && current !== null && latest !== null && current !== latest
                         ? { unreleasedCommit: latest } : {}),
                 };
@@ -888,6 +1021,7 @@ options = {}) {
                 result[name] = {
                     kind: 'github', version, current, latest,
                     updateAvailable: byVersion ?? (current !== null && latest !== null && current !== latest),
+                    ...(latest === null && byVersion === null ? { checkFailed: true, checkError: 'unavailable' } : {}),
                     ...(byVersion === false && current !== null && latest !== null && current !== latest
                         ? { unreleasedCommit: latest } : {}),
                 };
@@ -902,7 +1036,7 @@ options = {}) {
                     const source = options.releaseSources?.get(name);
                     if (source !== undefined) {
                         const release = await publishedReleaseUpdate(source, name);
-                        result[name] = { kind: 'npm', version, current: version, latest: release?.version ?? null, updateAvailable: isUpgrade(version, release?.version ?? null) };
+                        result[name] = { kind: 'npm', version, current: version, latest: release?.version ?? null, updateAvailable: isUpgrade(version, release?.version ?? null), ...(release === null ? { checkFailed: true, checkError: 'unavailable' } : {}) };
                         return;
                     }
                     const repo = lookupRepoFromUrl(spec);
@@ -912,9 +1046,15 @@ options = {}) {
                         return;
                     }
                 }
-                const meta = (await fetchJson(npmUrl(`${encodeURIComponent(name)}/latest`)));
-                const stable = typeof meta.version === 'string' ? meta.version : null;
-                const channel = channelFor.get(name);
+                const meta = await latestOrPackument(name, { allowMissing: true });
+                const registryStable = typeof meta?.version === 'string' && parseSemver(meta.version) !== null ? meta.version : null;
+                if (meta !== undefined && registryStable === null)
+                    throw new Error('npm latest response has no valid version');
+                // A pin from the organization's policy replaces what the registry
+                // calls newest, and a channel cannot go past it.
+                const pin = pinnedVersion(name);
+                const stable = pin ?? registryStable;
+                const channel = pin !== undefined ? undefined : channelFor.get(name);
                 const latest = channel === undefined ? stable : await versionOnChannel(name, channel, stable);
                 // Forwards is an update; a difference in the other direction is a
                 // channel switch and is reported as one, under its own field.
@@ -943,7 +1083,7 @@ options = {}) {
                     && isStableReleaseVersion(version)
                     && !/^https?:/i.test(spec) && !spec.includes(':') && !spec.includes('/');
                 const mature = desktopStable && upgrade
-                    ? await resolveDesktopMatureUpdate(name, version, profile, activeProfileDir, stable)
+                    ? await resolveDesktopMatureUpdate(name, version, profile, activeProfileDir, registryStable, pin)
                     : null;
                 if (mature?.nextMaturityAt !== null && mature?.nextMaturityAt !== undefined) {
                     nextCandidateMaturityAt = Math.min(nextCandidateMaturityAt, mature.nextMaturityAt);
@@ -954,28 +1094,87 @@ options = {}) {
                 result[name] = {
                     kind: 'npm', version, current: version, latest,
                     updateAvailable: mature === null ? upgrade && !held : mature.candidate !== null,
+                    ...(mature?.reason === 'registry-unavailable' ? { checkFailed: true, checkError: 'unavailable' } : {}),
                     ...(mature?.candidate !== null && mature?.candidate !== undefined ? { eligibleVersion: mature.candidate } : {}),
                     ...(mature?.heldUpdate !== undefined ? { heldUpdate: mature.heldUpdate }
                         : hold !== null && hold !== 'past' ? { heldUpdate: { latest: latest, until: hold.until, ...(hold.estimated ? { estimated: true } : {}) } } : {}),
                     ...(newerPrerelease === null ? {} : { newerPrerelease }),
                     ...(sideways ? { channelSwitch: latest } : {}),
                 };
+                // A registry update that is known to fail the click-time host guard
+                // is not actionable (#1307). Leave unknown facts alone, as the guard
+                // does. The market's own channel-following update is exempt there too.
+                const host = options.hostCompatibility;
+                const status = result[name];
+                const target = status.eligibleVersion ?? status.latest;
+                if (host !== undefined && !channelFor.has(name) && status.updateAvailable
+                    && isRegistryRangeSpec(spec) && version !== null && target !== null
+                    && isUpdatablePlugin(activeProfileDir, name, composed)) {
+                    try {
+                        const facts = target === registryStable
+                            ? manifestFacts(meta)
+                            : await host.lookupVersion(name, target);
+                        // Do not judge an aliased or stale response as the selected release.
+                        const returnedName = target === registryStable ? meta?.name : undefined;
+                        if (facts?.version !== target || (returnedName !== undefined && returnedName !== name))
+                            return;
+                        const verdict = deriveHostCompatibility(facts, host.version, host.packages);
+                        if (verdict.status !== 'incompatible')
+                            return;
+                        let compatible = null;
+                        if (pin === undefined) {
+                            // On Desktop, every replacement candidate must also satisfy the
+                            // current wait, with the same exclusions and timestamps.
+                            const windowMs = options.holdYoungReleases === true ? readMinimumReleaseAgeMs(profile, activeProfileDir) : null;
+                            const policy = options.holdYoungReleases === true ? readReleaseAgeExclusions(activeProfileDir, name) : null;
+                            if (options.holdYoungReleases === true && (windowMs === null || policy?.kind !== 'supported'))
+                                return;
+                            const maturity = windowMs !== null && policy?.kind === 'supported'
+                                ? { minimumReleaseAgeMs: windowMs, ...policy.exclusions } : undefined;
+                            const history = await fetchJson(npmUrl(encodeURIComponent(name)));
+                            compatible = compatibleUpdateInHistory(history, name, version, target, registryStable, host, isStableReleaseVersion(version) && isStableReleaseVersion(target), maturity);
+                        }
+                        // A missing history does not establish that no compatible version
+                        // exists. Retain the existing click-time behaviour in that case.
+                        if (compatible === undefined)
+                            return;
+                        const { eligibleVersion: _matureTarget, ...rest } = status;
+                        result[name] = compatible === null
+                            ? { ...rest, updateAvailable: false, hostUpdateBlocked: { version: target, requirement: verdict.requirement, hostVersion: host.version } }
+                            : { ...rest, compatibleVersion: compatible };
+                    }
+                    catch { /* A failed advisory lookup must not turn an offer into a false "current". */ }
+                }
             }
         }
         catch {
-            result[name] = { kind: (spec.startsWith('github:') || isGitHostedSpec(spec)) ? 'github' : 'npm', version, current: null, latest: null, updateAvailable: false };
+            result[name] = {
+                kind: (spec.startsWith('github:') || isGitHostedSpec(spec)) ? 'github' : 'npm',
+                version, current: null, latest: null, updateAvailable: false, checkFailed: true, checkError: 'unavailable',
+            };
         }
     }));
     // A plain dependency can have a newer release; it is just not an update the
     // market can apply (#793). Judged once, after every branch above has said
     // what it found, so no source kind (npm, github, git host) can slip past.
-    const composed = new Set(readProfileBundles(activeProfileDir));
     for (const [name, status] of Object.entries(result)) {
         if (status.updateAvailable !== true || isUpdatablePlugin(activeProfileDir, name, composed))
             continue;
         result[name] = { ...status, updateAvailable: false, notAPlugin: true };
     }
-    const now = Date.now();
-    updatesCache = { key: cacheKey, at: now, recheckAt: Math.min(now + UPDATES_TTL_MS, nextHoldRecheck(result), nextCandidateMaturityAt), data: result };
+    // A delayed check must not replace a newer snapshot or refill a cache that
+    // was invalidated while the request was in flight.
+    if (generation === updateCheckGeneration) {
+        const now = Date.now();
+        if (Object.values(result).some(status => status.checkFailed === true || status.checkError !== undefined)) {
+            // Keep the last confirmed data, but let the next ordinary refresh try
+            // again even when this was a forced refresh during the normal TTL.
+            if (updatesCache?.key === cacheKey)
+                updatesCache.recheckAt = now;
+        }
+        else {
+            updatesCache = { key: cacheKey, recheckAt: Math.min(now + UPDATES_TTL_MS, nextHoldRecheck(result), nextCandidateMaturityAt), data: result };
+        }
+    }
     return result;
 }

@@ -1,18 +1,18 @@
 diff --git a/resources/dsh-plugins/dshmarket/lib/discovery-compatibility.js b/resources/dsh-plugins/dshmarket/lib/discovery-compatibility.js
-index 9675e5a..b578a45 100644
+index 4327e53..2b8aca5 100644
 --- a/resources/dsh-plugins/dshmarket/lib/discovery-compatibility.js
 +++ b/resources/dsh-plugins/dshmarket/lib/discovery-compatibility.js
-@@ -11,7 +11,8 @@
- import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
- import { dirname } from 'node:path';
+@@ -10,7 +10,8 @@
+  */
+ import { createHash } from 'node:crypto';
  import { compareSemver, isSemver, satisfiesRange } from './check.js';
 -import { classifyPeer, crossesImplicitCeiling } from './compatibility.js';
 +import { classifyPeer } from './compatibility.js';
 +import { crossesLine } from './legacy-compat.js';
+ import { openDiscoveryCache } from './discovery-cache.js';
  import { marketFetch } from './net.js';
- import { isStableReleaseVersion } from './release-candidates.js';
- import { activeRegion, githubRoutesFor, rememberGithubRoute, throughProxy } from './regions.js';
-@@ -190,15 +191,36 @@ function rangeResult(hostVersion, declared) {
+ import { registryFor } from './npmrc.js';
+@@ -214,15 +215,36 @@ function rangeResult(hostVersion, declared) {
   */
  function declarationResult(declaration, hostVersion) {
      const satisfied = rangeResult(hostVersion, declaration.range);
@@ -373,18 +373,18 @@ index 0000000..e0eb548
 +    return { [`${name}@${version}`]: [hostVersion] };
 +}
 diff --git a/resources/dsh-plugins/dshmarket/lib/routes.js b/resources/dsh-plugins/dshmarket/lib/routes.js
-index 7aca642..c561caa 100644
+index a3d4a72..18e7f64 100644
 --- a/resources/dsh-plugins/dshmarket/lib/routes.js
 +++ b/resources/dsh-plugins/dshmarket/lib/routes.js
-@@ -45,6 +45,7 @@ import { asRegion, githubProxyManaged, normalizeGithubProxy, REGIONS, routesFor,
- import { resolveRegion } from './region-probe.js';
+@@ -54,6 +54,7 @@ import { resolveRegion } from './region-probe.js';
  import { acceleratedTarget, resolveHeadCommit } from './accelerate.js';
+ import { mismatchedWorkspaceRoot } from './github-install-target.js';
  import { sourceWebUrl, updateNotesFor } from './changelog.js';
 +import { exemptionsFor as legacyExemptionsFor, mergeExemptions as mergeLegacyExemptions, parseExactTarget as legacyParseTarget } from './legacy-compat.js';
- import { checkUpdates, isUpdatablePlugin, compareVersions, fetchNpmLatest, invalidateUpdates, readVersionMaturity, resolveDesktopMatureUpdate, resolveGitRemoteHead, isUpgrade, latestPublishedRecently, setUpdateRegistry, versionOnChannel } from './updates.js';
- import { isStableReleaseVersion } from './release-candidates.js';
- import { createThemeManager } from './themes.js';
-@@ -1417,8 +1418,69 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+ import { isCommitId } from './release-history.js';
+ import { activeReleaseBlockers, headlineBlocker, releaseBlockedMessage } from './release-blockers.js';
+ import { applyProfileBlockers, checkUpdates, isUpdatablePlugin, compareVersions, fetchNpmLatest, fetchRegistryLatest, invalidateUpdates, readVersionMaturity, resolveDesktopMatureUpdate, resolveGitRemoteHead, isUpgrade, latestPublishedRecently, setUpdateRegistry, versionOnChannel } from './updates.js';
+@@ -1805,8 +1806,69 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
              logEvent('warn', 'hot-sweep', `${name}: package removed outside the market — live mount dropped`);
          }
      }
@@ -443,14 +443,14 @@ index 7aca642..c561caa 100644
 +        }
 +    }
      /** Every plugin command goes through the pnpm-drift recovery wrapper (#20). */
--    const runPlugin = (profile, args, preserveProfilePolicy = false) => withHoistRecovery(commands.runPlugin, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
-+    const runPlugin = async (profile, args, preserveProfilePolicy = false) => {
+-    const runPlugin = (profile, args, preserveProfilePolicy = false, run = commands.runPlugin) => withHoistRecovery(run, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
++    const runPlugin = async (profile, args, preserveProfilePolicy = false, run = commands.runPlugin) => {
 +        // 只在 add 上做：remove / install 不引入新包，没有要豁免的对象。
 +        if (Array.isArray(args) && args.includes('add')) {
 +            const targets = args.slice(args.indexOf('add') + 1).filter((arg) => typeof arg === 'string' && !arg.startsWith('-'));
 +            await preauthorizeLegacy(targets);
 +        }
-+        return withHoistRecovery(commands.runPlugin, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
++        return withHoistRecovery(run, profile, args, activeProfileDir, { marketFlags, preserveProfilePolicy, ...(preserveProfilePolicy ? { releaseAgeBypass: false } : {}) });
 +    };
      /** The same, minus the release-age bypass: for a fresh install pinned to a young release (#594). */
      const runPluginKeepingReleaseAge = (profile, args) => withHoistRecovery(commands.runPlugin, profile, args, activeProfileDir, { releaseAgeBypass: false, marketFlags });

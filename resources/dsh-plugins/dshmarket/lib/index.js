@@ -6,12 +6,17 @@ import z from '@deepseek-ai/schemastery';
 import { dirname, isAbsolute } from 'node:path';
 import { createDesktopPluginRuntime, setHostPackageManager } from './dsh-cli.js';
 import { createOfficialDesktopRuntime } from './official-desktop.js';
-import { isDshProfileName } from './profile.js';
-import { setRequestGateSource, setTrustedHostsSource } from './http.js';
+import { isDshProfileName, profileDir } from './profile.js';
+import { admissionFacts, setRequestGateSource, setTrustedHostsSource } from './http.js';
 import { setLauncherInstallAnchorSource } from './dsh-install.js';
 import { mountMarketRoutes } from './routes.js';
 import { installDesktopMarketSettings, installMarketSettings } from './settings.js';
-import { MAX_AUTO_REPAIR_ATTEMPTS } from './pending-updates.js';
+import { observeStartupRepair } from './startup-repair-report.js';
+import { modelAccess, registerFindPlugin, setModelAccess } from './find-plugin.js';
+import { loadRegistry } from './registry.js';
+import { setConfigPolicyPath } from './policy.js';
+import { githubPackageVersionAt } from './github-install-target.js';
+import { activeRegion } from './regions.js';
 export const name = 'dsh-market';
 /**
  * How long after the market mounts an interrupted update is repaired.
@@ -33,6 +38,8 @@ export const Config = z.object({
     region: z.string().loose(),
     allowRestart: editable(z.boolean().loose()),
     maxSnapshots: editable(z.number().loose()),
+    findPluginCommand: z.boolean().loose(),
+    policy: z.string().loose(),
     buildEnv: z.dict(z.any()).loose().extra('default', undefined),
 }).loose();
 /**
@@ -193,14 +200,54 @@ export function useTrustedHosts(ctx) {
         }
         return hosts;
     });
+    // The gate below calls `connection.admit`, which verifies the browser login
+    // through `connection.authentication`. Cordis resolves a service property
+    // through the context the service was READ from, not the one that provided
+    // it: reading the connection from this plugin's own context — which
+    // declares `webServer` and `loader`, never the registry — made `admit`
+    // throw `cannot get property "connection.authentication" without inject`.
+    // The fence turns any throw into 403, so every route answered 403 for every
+    // browser, signed in or not, on every host that replaced `requestRejection`
+    // with `admit` (#1299).
+    //
+    // Declaring the registry is what makes that read legal, and the declared
+    // scope is what the call has to be made from. A host that has no registry —
+    // every release before `admit` existed — leaves the scope cold, and the
+    // source below then reads the connection from here exactly as it always
+    // did: `requestRejection` needs no such declaration. A host that has one
+    // makes both branches reachable, which is the whole point.
+    let gateCtx;
+    const gateScope = ctx.inject(['connection', 'connection.authentication'], (loginCtx) => {
+        gateCtx = loginCtx;
+        return () => { if (gateCtx === loginCtx)
+            gateCtx = undefined; };
+    });
     // The same service carries the host's request gate (#603): its fence plus
     // its browser login, the check its own API runs. Read per request for the
     // same reason as the authorities above.
     const previousGate = setRequestGateSource(() => {
-        const connection = ctx.get('connection');
-        const gate = connection?.requestRejection;
-        return typeof gate === 'function'
-            ? (request => gate.call(connection, request))
+        const connection = (gateCtx ?? ctx).get('connection');
+        // Fail closed while the host's async `connection` service is still
+        // initializing (or has been disposed). Every supported DSH host —
+        // including 0.1.0-rc.8 — registers `connection` once started; only a
+        // mounted `connection` without `requestRejection` or `admit` means a
+        // legacy host with no browser login.
+        if (connection === undefined)
+            return () => 503;
+        const gate = connection.requestRejection;
+        if (typeof gate === 'function') {
+            return request => gate.call(connection, request);
+        }
+        // DSH 0.2.3 removed requestRejection for `admit(request)`: the Host/Origin
+        // fence, then the registered credential providers, answering `{ peer }` or
+        // `{ rejection: status }` (#1289). Without this the gate quietly became a
+        // no-op on those hosts.
+        const admit = connection.admit;
+        return typeof admit === 'function'
+            ? (request => {
+                const answer = admit.call(connection, admissionFacts(request));
+                return typeof answer?.rejection === 'number' ? answer.rejection : answer === undefined ? 403 : undefined;
+            })
             : undefined;
     });
     // The setter returns the PREVIOUS source, not a restore closure — the same
@@ -208,6 +255,11 @@ export function useTrustedHosts(ctx) {
     return () => {
         setTrustedHostsSource(previous);
         setRequestGateSource(previousGate);
+        // The scoped fiber holds the only declaration that made the gate readable;
+        // keeping it alive after the source is pulled back would leave a dependency
+        // on a host that may never provide it.
+        void Promise.resolve(gateScope.dispose()).catch(() => { });
+        gateCtx = undefined;
     };
 }
 /**
@@ -238,11 +290,20 @@ export function useLauncherInstallAnchor(ctx) {
         setLauncherInstallAnchorSource(previous);
     };
 }
+/** Wire an optional `policy` path from cordis.yml into policy resolution and restore on dispose. */
+export function useConfigPolicyPath(path) {
+    const next = typeof path === 'string' && isAbsolute(path.trim()) ? path.trim() : null;
+    const previous = setConfigPolicyPath(next);
+    return () => {
+        setConfigPolicyPath(previous);
+    };
+}
 export function apply(ctx, config) {
     ctx.inject(['webServer', 'loader'], (hostCtx) => {
         const host = hostCtx;
-        // Before any branch mounts: every host-version surface reads detection
-        // through the anchor, so it has to be in place before those exist.
+        // Before any branch mounts: policy resolution and host-version detection
+        // both need their launcher/config inputs ready before routes serve traffic.
+        host.effect(() => useConfigPolicyPath(valueOf(config?.policy)), 'dsh-market: config policy path');
         host.effect(() => useLauncherInstallAnchor(ctx), 'dsh-market: launcher install anchor');
         const desktopProfiles = ctx.get('desktopProfiles');
         if (desktopProfiles === undefined) {
@@ -291,7 +352,24 @@ export function apply(ctx, config) {
                 // Hand the invocation to the runtime only. Do not register it
                 // globally: other official-desktop installs still go through the
                 // manager (#702). The market itself is the one exception (#982).
-                hostPackageManagerOf(profileContext));
+                hostPackageManagerOf(profileContext), {
+                    // A Git bundle's in-place update names the exact version of the
+                    // commit it installs; the commit's package.json is the only place
+                    // that number lives.
+                    gitVersionAt: spec => githubPackageVersionAt(spec, activeRegion()),
+                    // dsh 0.2.2+ announces the steps of an in-place update; the page
+                    // shows which one is running instead of one fixed line.
+                    watchUpdateSteps: (requestId, listener) => {
+                        const subscribe = hostCtx.on;
+                        if (typeof subscribe !== 'function')
+                            return () => { };
+                        const dispose = subscribe.call(hostCtx, 'plugin-manager/update-state', progress => {
+                            if (progress.requestId === requestId && typeof progress.step === 'string')
+                                listener(progress.step);
+                        });
+                        return typeof dispose === 'function' ? dispose : () => { };
+                    },
+                });
                 const resolved = {
                     profile: profileName,
                     ...(profileDirectory === undefined ? {} : { profileDirectory }),
@@ -314,23 +392,30 @@ export function apply(ctx, config) {
                 installDesktopMarketSettings(ctx);
                 host.effect(() => {
                     const restoreTrustedHosts = useTrustedHosts(ctx);
-                    const disposeRoutes = mountMarketRoutes(host, resolved, runtime, agentsLookupOf(ctx));
+                    const startupRepair = observeStartupRepair(profileName, profileDir(profileName, profileDirectory));
+                    const disposeRoutes = mountMarketRoutes(host, {
+                        ...resolved, startupRepair: startupRepair.read, dismissStartupRepair: startupRepair.dismiss,
+                    }, runtime, agentsLookupOf(ctx));
+                    let started = false;
                     const repairTimer = setTimeout(() => {
+                        started = true;
                         void runtime.repairPendingUpdates().then(report => {
-                            if (report.reinstalled.length === 0 && report.failed.length === 0)
-                                return;
-                            const abandoned = report.abandoned.length === 0
-                                ? ''
-                                : `, ${String(report.abandoned.length)} given up on after ${String(MAX_AUTO_REPAIR_ATTEMPTS)} starts — reinstall from Settings → Plugins: ${report.abandoned.join(', ')}`;
-                            console.warn(`dsh-market: ${String(report.reinstalled.length)} interrupted update(s) reinstalled, ${String(report.failed.length)} still pending${abandoned}`);
-                        });
+                            startupRepair.finish(report);
+                            // Exhausted updates are logged once by the journal and remain visible in Tasks.
+                            const pending = report.failed.filter(entry => entry.cause !== 'abandoned').length;
+                            if (report.reinstalled.length > 0 || pending > 0) {
+                                console.warn(`dsh-market: ${String(report.reinstalled.length)} interrupted update(s) reinstalled, ${String(pending)} still pending`);
+                            }
+                        }, () => { startupRepair.finish(); });
                     }, PENDING_UPDATE_REPAIR_DELAY_MS);
                     repairTimer.unref?.();
                     return async () => {
                         clearTimeout(repairTimer);
-                        disposeRoutes();
+                        if (!started)
+                            startupRepair.finish();
+                        const routesDisposed = disposeRoutes();
                         restoreTrustedHosts();
-                        await runtime.dispose();
+                        await Promise.all([routesDisposed, runtime.dispose()]);
                     };
                 }, 'dsh-market: official Desktop routes and package operations');
                 return;
@@ -368,8 +453,9 @@ export function apply(ctx, config) {
                 const restoreTrustedHosts = useTrustedHosts(ctx);
                 const disposeRoutes = mountMarketRoutes(host, resolved, undefined, agentsLookupOf(ctx));
                 return () => {
-                    disposeRoutes();
+                    const routesDisposed = disposeRoutes();
                     restoreTrustedHosts();
+                    return routesDisposed;
                 };
             }, 'dsh-market: http routes');
             return;
@@ -420,11 +506,36 @@ export function apply(ctx, config) {
                 // market can ask for a replay instead of mounting a second entry.
                 const disposeRoutes = mountMarketRoutes(host, resolved, runtime, agentsLookupOf(ctx), desktopProfiles.pluginActivation);
                 return async () => {
-                    disposeRoutes();
+                    const routesDisposed = disposeRoutes();
                     restoreTrustedHosts();
-                    await runtime.dispose();
+                    await Promise.all([routesDisposed, runtime.dispose()]);
                 };
             }, 'dsh-market: Desktop http routes and package operations');
         });
+    });
+    // The user's own model, for `/find-plugin` and the market's AI search. Both
+    // services are read at call time: a host without them answers "no model".
+    setModelAccess({
+        llm: () => ctx.get('llm'),
+        defaultSelection: () => {
+            const config = ctx.get('agentDefaultModel');
+            try {
+                return config?.currentSelection();
+            }
+            catch {
+                return undefined;
+            }
+        },
+    });
+    // `/find-plugin` in the chat. Only hosts that ship the command registry
+    // (dsh-commands) offer it; on an older host this never runs and nothing
+    // else depends on it. `findPluginCommand: false` opts out of it entirely,
+    // for operators who keep the slash menu short; the market's own AI search is
+    // unaffected.
+    if (valueOf(config?.findPluginCommand) === false)
+        return;
+    ctx.inject(['commands'], (commandsCtx) => {
+        const commands = commandsCtx.commands;
+        commandsCtx.effect(() => registerFindPlugin(commands, () => loadRegistry(), modelAccess()), 'dsh-market: /find-plugin command');
     });
 }

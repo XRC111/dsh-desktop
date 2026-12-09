@@ -41,6 +41,11 @@ export declare function absoluteTarballUrl(tarball: string, registry: string): s
  */
 export declare function fileFromTarball(gz: Buffer, wanted: string): Buffer | null;
 /**
+ * Async variant that decompresses on libuv's worker pool so a multi-megabyte
+ * catalog tarball does not stall the host Node event loop (#1338).
+ */
+export declare function fileFromTarballAsync(gz: Buffer, wanted: string): Promise<Buffer | null>;
+/**
  * The catalog carried by a published package, and the version it came from.
  *
  * The version doubles as the cache validator — a better one than an ETag,
@@ -74,4 +79,4 @@ file?: string): Promise<{
  * @param pkg - package name.
  * @param file - exact entry name inside the tarball (`package/cordis.patch.yml`).
  */
-export declare function packageFileFromRegistry(registry: string, pkg: string, file: string): Promise<Buffer | null>;
+export declare function packageFileFromRegistry(base: string, pkg: string, file: string): Promise<Buffer | null>;

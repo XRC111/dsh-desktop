@@ -15,8 +15,10 @@
  * tree changes back to the file it read (see dsh's agent-presets PresetTree
  * for the in-tree precedent).
  */
+import { type UpdateCheckIntervalHours } from './update-notification-settings.ts';
 import { type Channel } from './channels.ts';
 import { type Region } from './regions.ts';
+import { type UserCatalog } from './catalogs.ts';
 interface HotRow {
     id: string;
     name: string;
@@ -25,15 +27,40 @@ interface PluginHandle {
     await(): Promise<unknown>;
     dispose(): Promise<unknown> | void;
 }
+/** One structured record delivered to a host logger exporter (cordis `Message`). */
+interface HostLogMessage {
+    name?: unknown;
+    type?: unknown;
+    args?: unknown;
+}
+/**
+ * Sink shape accepted by cordis' `LoggerService.exporter`.
+ *
+ * `levels` is not optional decoration: the service skips a record before it
+ * ever reaches `export` when
+ * `(levels[name] ?? levels.default ?? logger.level ?? 1) < record.level`.
+ * The default threshold is `1`, and `warn` is level `2` — a sink that leaves
+ * `levels` out never sees a single warning.
+ */
+interface HostLogSink {
+    levels?: Record<string, number>;
+    export(message: HostLogMessage): void;
+}
 interface HotContext {
     plugin(plugin: unknown, config: unknown): PluginHandle;
     logger?: {
         info?(message: string): void;
         warn(message: string): void;
+        /**
+         * Optional structured sink: cordis' `LoggerService.exporter` hands over
+         * every record the process logs and returns a disposer. Absent on hosts
+         * whose logger is a bare object, and on test doubles.
+         */
+        exporter?(sink: HostLogSink): unknown;
     };
 }
 /**
- * Profile-scoped resolution for hot-mount rows: turn a bare package name into
+ * Profile-scoped resolution for hot-mount imports: turn a bare package name into
  * the absolute `file://` entry URL of the package just installed into
  * `profileDir`.
  *
@@ -47,7 +74,7 @@ interface HotContext {
  * back to "restart required", blaming the plugin for what is a resolution
  * anchor problem.
  *
- * Resolving the row name HERE, against the profile the package was actually
+ * Resolving the module at import time, against the profile it was actually
  * installed into, is anchor-independent: `require.resolve` walks
  * `profileDir/node_modules` natively, so the tree hands the loader a
  * `file://` URL needing no further resolution. Non-bare specifiers (relative
@@ -59,10 +86,21 @@ interface HotContext {
  * whose entry cannot be located via `require.resolve` (no `main`/exports —
  * the market's own `entryArtifactExists` heuristic covers those shapes before
  * an install is accepted) is not something this resolver should guess about.
- * Client-only shims never reach this function (their rows are replaced by a
- * no-op host module before the file is written).
+ * Client-only shims never reach this function: their import returns a no-op
+ * host module before attempting package resolution.
  */
 export declare function resolveProfileEntry(profileDir: string, name: string): string;
+/**
+ * Whether a loader entry's fiber is alive (not failed, disposed, or unloading).
+ *
+ * `cordis-plugin-loader` keeps the disposed or failed `Fiber` instance on
+ * `entry.fiber` instead of clearing it to `undefined` (`uid` becomes `null`
+ * and `state` becomes FAILED=3 / DISPOSED=4 / UNLOADING=5). Checking only
+ * `entry.fiber !== undefined` treated stopped and failed entries as live
+ * (#1317). Test fakes and older loaders that omit `state`/`uid` (`fiber: {}`)
+ * still count as live.
+ */
+export declare function isLiveFiber(fiber: unknown): boolean;
 /**
  * Insert rows of a plugin's bundle patch, or null when the patch contains
  * anything beyond plain `id`/`name` insert rows (config blocks, disables,
@@ -166,6 +204,14 @@ export interface MarketState {
      */
     favorites?: string[];
     /**
+     * Extra catalogs the user added in the settings card: a URL or an absolute
+     * file path each, nothing secret. Optional on the way in like `favorites`
+     * (omitted means "the caller has nothing to say"); an explicit empty list
+     * is how the last one is removed. Ignored while the policy sets
+     * `userCatalogs: false`.
+     */
+    userCatalogs?: UserCatalog[];
+    /**
      * Package names the user hid from Discover and Themes (#657).
      *
      * Local, per-profile, reversible. The Hidden tab lists the same names so
@@ -192,6 +238,10 @@ export interface MarketState {
      * An empty array is how the last name is removed.
      */
     updateExempt?: string[];
+    /** Background update checks run only after an explicit opt-in. */
+    backgroundUpdateChecks?: boolean;
+    /** Polling cadence; absent or invalid legacy values use the six-hour default. */
+    backgroundUpdateIntervalHours?: UpdateCheckIntervalHours;
     /** User-supplied HTTPS prefix used when the built-in GitHub routes fail. */
     githubProxy?: string;
     /**
@@ -211,11 +261,10 @@ export interface MarketState {
     /**
      * Whether the market still lists its own page in Settings (#1015).
      *
-     * Absent means shown. Only an explicit `false` is stored, unlike
-     * `sidebarEntry`: this entry has always been on, and every host before
-     * 0.2.1 offers it as the only door, so an absent field is the ordinary
-     * case rather than an unanswered question. Turning it back on clears the
-     * field so a later default change still reaches users who never touched it.
+     * Absent means "not chosen": hidden wherever the Plugins page tab or the
+     * sidebar row is a way in, shown where it is the only one (a host before
+     * 0.2.1). Both answers are stored, like `sidebarEntry`, so turning it on
+     * keeps it on.
      */
     settingsSection?: boolean;
     /**
@@ -257,6 +306,30 @@ export interface MarketState {
      * src/dsh-cli.ts spawnEnv for the precedence once it reaches a child.
      */
     buildEnv?: Record<string, string>;
+    /**
+     * When this market installed or last updated each package (#1142/#1121).
+     *
+     * A row in the installed list has no time of its own. `node_modules/<pkg>`
+     * mtime is not one (pnpm rewrites it on every install, so a batch all
+     * shares one instant) and `.plugin-manager/logs/operation-*` is a log with
+     * a retention policy, not a field. So the market writes its own stamps at
+     * the two moments it knows: an install it ran, and an update that landed.
+     *
+     * Two consequences worth stating in the shape itself:
+     * - A package installed anywhere else (the CLI, the host's plugins page) has
+     *   no entry, and displaying a guessed one would be worse than displaying
+     *   nothing: "按安装时间排" would then be an ordering of guesses.
+     * - Keys carry no profile: the file is per profile already, and a copied
+     *   profile inheriting another's timestamps would be inventing history.
+     */
+    installTimes?: Record<string, InstallTimes>;
+}
+/** One package's market-recorded timestamps, both ISO 8601. */
+export interface InstallTimes {
+    /** When this market installed the package. Absent when it did not. */
+    installedAt?: string;
+    /** When an update of it last landed. Absent when it never updated here. */
+    updatedAt?: string;
 }
 /** Why a package is no longer declared, and what to put back. */
 export interface BrokenPlugin {
@@ -281,6 +354,13 @@ export declare const MAX_BLOCKED = 500;
 export declare const MAX_UPDATE_EXEMPT = 500;
 /** npm package names are at most 214 characters. Longer values are not names. */
 export declare const MAX_BLOCKED_NAME = 214;
+/**
+ * Upper bound on the install-time map (#1142). One entry per package the
+ * market itself installed, and a profile with 500 of those is already an
+ * outlier; the cap keeps state.json from growing with every plugin the user
+ * ever tried and removed.
+ */
+export declare const MAX_INSTALL_TIMES = 500;
 /**
  * Sanitize an untrusted build-env map (state.json, or the card route's body)
  * into the shape spawnEnv can merge.
@@ -345,13 +425,47 @@ export declare function writeDisabled(profileDir: string, disabled: Set<string>)
 export declare function readDisabledThemes(profileDir: string): Set<string>;
 /** @deprecated theme-specific alias — kept for pre-#60 callers. */
 export declare function writeDisabledThemes(profileDir: string, disabled: Set<string>): void;
-/** Package names currently live through a market hot mount (patch or shim). */
+/**
+ * The market installed these packages just now (#1142): both stamps are this
+ * moment, because the first install is also the last change so far.
+ */
+export declare function recordInstalled(profileDir: string, names: readonly string[], at?: Date): void;
+/**
+ * An update of these packages landed: only the update stamp moves.
+ *
+ * A package with no entry keeps `installedAt` absent — the market never saw
+ * it installed, and "when I first noticed it" is a different fact. Writing it
+ * here would make the sort report a guessed install order as history.
+ */
+export declare function recordUpdated(profileDir: string, names: readonly string[], at?: Date): void;
+/** The package is gone: its stamps must not outlive it. */
+export declare function forgetInstalled(profileDir: string, name: string): void;
+/**
+ * Forget every hot mount. Called when the market's routes unload.
+ *
+ * The trees these tables point at hang off the market's own instance, so
+ * they go down with it. The tables do not: they are module state, and a
+ * module the host did not replace — its file did not change — is still
+ * loaded when the next instance starts (src/self-reload.ts). Left as they
+ * are, the new instance would believe a plugin is still mounted that its
+ * predecessor took down: its shim would never be mounted again, and
+ * "switch off" would dispose a handle that is already gone while the plugin,
+ * brought back by the host's own composition, kept running.
+ */
+export declare function resetHotState(): void;
+/** Package names whose hot-mount trees are still attached and can be removed. */
 export declare function listHotMounts(): string[];
+/** Report a failed child only when it belongs to this package's hot-mount tree. */
+export declare function hotMountFailure(packageName: string, profileDir?: string): string | null;
+/** Hot mounts the market can report as live. */
+export declare function listLiveHotMounts(): string[];
 /** Outcome of one hot-mount attempt; `reason` explains non-`ok` results. */
 export interface HotMountResult {
     ok: boolean;
     /** Bilingual reason shown to the user instead of a bare restart banner. */
     reason: string | null;
+    /** The tree is still attached so its running components can continue. */
+    retained?: true;
     /**
      * Set when nothing was attempted because this package can only come up on a
      * start — its patch holds more than plain inserts. That is a verdict about
@@ -373,11 +487,12 @@ export declare function hotUnmount(packageName: string): Promise<boolean>;
  * @param ctx - market host context; the subtree unwinds with the market's fiber.
  * @param profileDir - profile the package was installed into.
  * @param packageName - installed package to activate.
+ * @param keepOff - component ids the user's profile keeps disabled.
  * @returns whether the plugin is live without a restart, plus the reason
  * when it is not (P0-2: the UI must distinguish "restart will fix it" from
  * "this package can never hot-mount").
  */
-export declare function hotMount(ctx: HotContext, profileDir: string, packageName: string): Promise<HotMountResult>;
+export declare function hotMount(ctx: HotContext, profileDir: string, packageName: string, keepOff?: ReadonlySet<string>): Promise<HotMountResult>;
 /**
  * Mount every installed client-only package (`dsh.client` without
  * `dsh.bundle`) at market startup. The bundle reconcile skips these packages

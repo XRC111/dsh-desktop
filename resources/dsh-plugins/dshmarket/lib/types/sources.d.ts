@@ -52,6 +52,19 @@ export declare function repoOf(url: string): string | null;
  */
 export declare function codeloadTarball(repo: string, sha: string, proxy: string | null): string;
 /**
+ * The GitHub source behind an install target, in whatever spelling that
+ * target uses — `owner/repo` in its ORIGINAL case, plus any `#path:`
+ * subpath.
+ *
+ * Current installs use `github:` shortcuts. Older regional installs can
+ * still carry a prefix-proxied codeload tarball, so both spellings resolve
+ * here during update, duplicate detection, and recovery.
+ */
+export declare function githubShortcut(spec: string): {
+    repo: string;
+    subpath: string | null;
+} | null;
+/**
  * Extract a GitHub repo URL from a URL that may be a Release asset tarball
  * (the format used by the catalog: releases/latest/download/ or
  * releases/download/vX.Y.Z/).
@@ -231,7 +244,21 @@ export declare function installTargetFor(entry: {
     url: string;
     npm?: unknown;
     tarball?: unknown;
+    source?: unknown;
+    git?: unknown;
+    offlineTarball?: unknown;
 }): string | null;
+export interface CatalogReleaseSource {
+    repo: string;
+    asset: string;
+    manifest: string;
+}
+/** Only the catalog's own floating asset opts an existing archive into updates. */
+export declare function catalogReleaseSourceOf(spec: string, entry: {
+    url: string;
+    npm?: unknown;
+    tarball?: unknown;
+}): CatalogReleaseSource | null;
 /**
  * The target to retry with when a prebuilt release tarball could not be
  * installed — the entry's own GitHub source, which is what it would have

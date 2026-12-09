@@ -18,9 +18,12 @@
  * to the origin registry — verified against the Tencent mirror, which serves
  * its own host in that field.
  */
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gunzipSync } from 'node:zlib';
 import { fetchBodyWhileProgressing } from './body-progress.js';
 import { marketFetch } from './net.js';
+import { registryFor } from './npmrc.js';
+const gunzipAsync = promisify(gunzip);
 /** Long enough for a multi-megabyte tarball on a slow link, short enough to fall back. */
 const TIMEOUT_MS = 20_000;
 /**
@@ -66,14 +69,7 @@ const SIZE_OFFSET = 124;
 const SIZE_LENGTH = 12;
 const TYPE_OFFSET = 156;
 const BLOCK = 512;
-/**
- * One file's bytes from a gzipped tar, or null when it is not in there.
- *
- * @param gz - the gzipped tarball.
- * @param wanted - the exact entry name, npm-style (`package/plugins.json`).
- */
-export function fileFromTarball(gz, wanted) {
-    const buf = gunzipSync(gz);
+function extractFileFromTar(buf, wanted) {
     let offset = 0;
     while (offset + BLOCK <= buf.length) {
         const name = buf.toString('utf8', offset + NAME_OFFSET, offset + NAME_OFFSET + NAME_LENGTH).replace(/\0.*$/s, '');
@@ -94,6 +90,22 @@ export function fileFromTarball(gz, wanted) {
         offset += Math.ceil(size / BLOCK) * BLOCK;
     }
     return null;
+}
+/**
+ * One file's bytes from a gzipped tar, or null when it is not in there.
+ *
+ * @param gz - the gzipped tarball.
+ * @param wanted - the exact entry name, npm-style (`package/plugins.json`).
+ */
+export function fileFromTarball(gz, wanted) {
+    return extractFileFromTar(gunzipSync(gz), wanted);
+}
+/**
+ * Async variant that decompresses on libuv's worker pool so a multi-megabyte
+ * catalog tarball does not stall the host Node event loop (#1338).
+ */
+export async function fileFromTarballAsync(gz, wanted) {
+    return extractFileFromTar(await gunzipAsync(gz), wanted);
 }
 /**
  * The catalog carried by a published package, and the version it came from.
@@ -138,7 +150,7 @@ file = 'package/plugins.json') {
     // the ceiling while bytes were still arriving, and the catalog fell through
     // to a source that took longer still. TIMEOUT_MS still bounds the wait for
     // the response to start, the one thing a fixed timer is good at.
-    const bytes = fileFromTarball(Buffer.from(await fetchBodyWhileProgressing(marketFetch, absoluteTarballUrl(tarball, registry), `${pkg} tarball`)), file);
+    const bytes = await fileFromTarballAsync(Buffer.from(await fetchBodyWhileProgressing(marketFetch, absoluteTarballUrl(tarball, registry), `${pkg} tarball`)), file);
     if (bytes === null)
         throw new Error(`${pkg}@${version} carries no ${file}`);
     return { version, data: JSON.parse(bytes.toString('utf8')) };
@@ -157,7 +169,8 @@ file = 'package/plugins.json') {
  * @param pkg - package name.
  * @param file - exact entry name inside the tarball (`package/cordis.patch.yml`).
  */
-export async function packageFileFromRegistry(registry, pkg, file) {
+export async function packageFileFromRegistry(base, pkg, file) {
+    const registry = registryFor(pkg, base);
     try {
         const metaRes = await marketFetch(`${registry}/${encodeURIComponent(pkg)}/latest`, {
             signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -172,7 +185,7 @@ export async function packageFileFromRegistry(registry, pkg, file) {
         const tarRes = await marketFetch(absoluteTarballUrl(tarball, registry), { signal: AbortSignal.timeout(TIMEOUT_MS) });
         if (!tarRes.ok)
             return null;
-        return fileFromTarball(Buffer.from(await tarRes.arrayBuffer()), file);
+        return await fileFromTarballAsync(Buffer.from(await tarRes.arrayBuffer()), file);
     }
     catch {
         return null;

@@ -1,14 +1,27 @@
 /**
- * Registry access: the curated list from awesome-dsh-plugin.com, fetched
- * fresh on every request. See `loadRegistry` for why there is nothing
- * behind it any more.
+ * Access to the curated list from awesome-dsh-plugin.com. Each new load
+ * revalidates the catalog with its source.
  */
 import { BODY_STALL_TIMEOUT_MS, HEADERS_TIMEOUT_MS, readBodyWhileProgressing } from './body-progress.js';
 import { logEvent } from './log.js';
 import { configuredProxy, marketFetch } from './net.js';
 import { catalogFromPackage } from './catalog-npm.js';
+import { discardServed, forgetServedAll, readServed, scheduleServedWrite, } from './catalog-served-cache.js';
 import { activeRegion, catalogSourcesFor, routesFor } from './regions.js';
 import { NPM_NAME_RE } from './sources.js';
+import { catalogConfig, forgetExtraCatalogs, loadExtra, mergeSources, PUBLIC_LABEL, } from './catalogs.js';
+/**
+ * How long a successful catalog load may take before it leaves a line behind.
+ *
+ * A load that fails already documents itself: the thrown message carries the
+ * elapsed time and the attempt count. A load that SUCCEEDS carries nothing,
+ * so a market that took forty seconds and one that took two produce the same
+ * export — "(none — the buffer starts empty on every start)" — and a report
+ * cannot tell them apart (#1181: thirteen seconds, twenty, forty on the same
+ * machine, five minutes on the run that failed, all with an empty session).
+ * The threshold sits above any healthy load, so the ordinary case stays quiet.
+ */
+const SLOW_CATALOG_MS = 5_000;
 /**
  * Category ids for one catalog entry, de-duplicated in declaration order.
  *
@@ -58,42 +71,38 @@ export function pluginPreviousNpm(plugin) {
     return names;
 }
 /**
- * Where the curated list comes from now lives in the region routing table
- * (src/regions.ts), because it is one of several addresses that move
- * together when a user changes download region.
- *
- * `DSHM_REGISTRY_URL` keeps its meaning there, unchanged: overridable
- * through the process environment ONLY — the layer-3 e2e points it at a
- * local fixture catalog so the install route can be driven end to end
- * without publishing anything.
- *
- * This does not weaken the install route's registry check. That check exists
- * to stop a malicious PAGE from POSTing an arbitrary source at the local
- * server; a page cannot set environment variables, and anyone who can set
- * this process's environment already controls the process. What the override
- * changes is WHICH list is curated, never WHETHER the check runs.
- */
-/**
  * The catalog we were last served, with the validator identifying it.
  *
  * This is NOT the cache that was removed, and the difference is the whole
  * point. That cache SKIPPED the request for an hour and answered from
  * memory — it asserted freshness without ever asking. This asks the origin
- * every single time; the validator only lets the origin answer "still the
- * same" (304) instead of resending a megabyte. Freshness is verified on
- * every call either way, so `data` below is only ever returned when the
- * server has just confirmed it is current.
+ * on each new load; concurrent readers share that validation. The validator
+ * lets the origin answer "still the same" (304) instead of resending a megabyte.
+ * `data` below is only returned after the origin confirms it is current.
  *
- * In memory rather than on disk: a restart is rare enough that paying one
- * full download for it costs nothing, and a file would be one more thing
- * that can be found on a machine and mistaken for the catalog itself.
+ * Snapshots are kept per source key so a multi-source public list does not
+ * force a disk re-read of every earlier origin just because the last success
+ * was a fallback. `served` is the most recent of those.
  *
- * Measured against the live origin (GitHub Pages behind Fastly, which
- * serves both `etag` and `last-modified`): 295 KB and 1.3s unconditional,
- * 0 bytes and 0.5s for a 304. The reporter whose fetch took 9.9s was
- * downloading the full 1.07 MB every time they opened the market.
+ * This map is only the public `fetchCatalog` path (official URL / catalog npm
+ * package — typically 1–3 keys per region). User and policy catalogs go
+ * through `loadExtra` and a separate in-memory cache; they do not add entries
+ * here and are not bounded by `MAX_USER_CATALOGS`. `forgetCatalog()` clears
+ * the map when the region or catalog configuration changes.
+ *
+ * The same snapshots are also written under DSH_HOME (#1338), because the
+ * catalog is now ~20 MB and a restart otherwise pays a full download every
+ * time. Disk does not skip the request and it is not a fallback: a restart
+ * still asks the origin, and a failure is still a failure. A write that
+ * fails is logged and ignored — the load that just succeeded must not
+ * become an error because the disk was full. The file is not named
+ * `plugins.json`, so it cannot be mistaken for the catalog itself.
  */
+const servedByKey = new Map();
 let served = null;
+let pendingCatalog = null;
+// Each new load or explicit reset supersedes the previous cache writer.
+let catalogRevision = 0;
 /** Identity of a catalog source, for scoping the validator to its origin. */
 function sourceKey(source) {
     return source.kind === 'npm' ? `npm:${source.registry}/${source.pkg}` : `url:${source.url}`;
@@ -119,16 +128,37 @@ function asRegistry(value) {
     return { ...data, plugins };
 }
 /**
- * Drop what we remember, so the next call is unconditional.
- *
- * Exists for tests: the memo is module state, and a spec that asserted a
- * 304 would otherwise leak a validator into the next one.
+ * Drop the validator and detach any earlier load, so the next call starts an
+ * unconditional request. Earlier callers can still receive their own result.
  */
 export function forgetCatalog() {
+    servedByKey.clear();
     served = null;
+    pendingCatalog = null;
+    pendingMerged = null;
+    lastMerged = null;
+    forgetExtraCatalogs();
+    // Bump before touching disk so an in-flight publish cannot reinstate memory
+    // even when clearing the directory throws (read-only home, Windows lock).
+    catalogRevision += 1;
+    forgetServedAll();
 }
 /**
- * The catalog, revalidated every time it is asked for.
+ * Drop only the in-memory snapshot, leaving the disk copy in place.
+ *
+ * Tests use this to stand in for a process restart. {@link forgetCatalog}
+ * also deletes the disk copy, which is what a user retry must do.
+ */
+export function resetServedMemoryForTests() {
+    servedByKey.clear();
+    served = null;
+    pendingCatalog = null;
+    pendingMerged = null;
+    lastMerged = null;
+}
+/**
+ * The catalog, revalidated on each new load. Discovery and the update check
+ * share a revalidation while it is in flight for the same configured sources.
  *
  * There used to be three answers here — live, a one-hour in-memory cache,
  * and a snapshot bundled into the npm package — and only the first was
@@ -147,7 +177,159 @@ export function forgetCatalog() {
  * would rebuild exactly the fallback this replaced.
  * @throws when the catalog cannot be fetched or does not look like one.
  */
-export async function loadRegistry(region = activeRegion()) {
+function loadPublicCatalog(region) {
+    const ownSources = routesFor(region).catalog.length;
+    const catalogSources = catalogSourcesFor(region);
+    const key = JSON.stringify([region, ownSources, catalogSources.map(sourceKey)]);
+    if (pendingCatalog?.key === key)
+        return pendingCatalog.result;
+    const revision = ++catalogRevision;
+    const result = fetchCatalog(region, ownSources, catalogSources, revision).finally(() => {
+        if (revision === catalogRevision)
+            pendingCatalog = null;
+    });
+    pendingCatalog = { key, result };
+    return result;
+}
+/** Every source failed (or the only one did): the message for the page, and what each source said. */
+export class CatalogLoadError extends Error {
+    sources;
+    constructor(message, sources) {
+        super(message);
+        this.name = 'CatalogLoadError';
+        this.sources = sources;
+    }
+}
+let pendingMerged = null;
+/** The last merge, reused while none of its inputs changed (callers key caches on the object). */
+let lastMerged = null;
+/**
+ * The catalog, revalidated on each new load: the public catalog plus whatever
+ * the organization's policy and the user added.
+ *
+ * With nothing configured this IS {@link loadPublicCatalog} — the same
+ * requests, the same object — which is the promise that a user with no policy
+ * and no extra catalogs sees no change. Otherwise every source is read on its
+ * own, in parallel: one that fails costs the user that source and is reported
+ * in `sources`, never the others.
+ * @throws when nothing could be loaded; {@link CatalogLoadError} carries the per-source detail.
+ */
+export function loadRegistry(region = activeRegion()) {
+    const config = catalogConfig();
+    if (!config.active)
+        return loadPublicCatalog(region);
+    const key = JSON.stringify([region, config.signature]);
+    if (pendingMerged?.key === key)
+        return pendingMerged.result;
+    const result = loadMerged(region, config).finally(() => {
+        if (pendingMerged?.result === result)
+            pendingMerged = null;
+    });
+    pendingMerged = { key, result };
+    return result;
+}
+async function loadMerged(region, config) {
+    const publicLoad = config.publicEnabled
+        ? loadPublicCatalog(region).then(registry => ({ registry }), (error) => ({ error }))
+        : null;
+    const extras = await Promise.all(config.extras.map(source => loadExtra(source)));
+    const publicResult = publicLoad === null ? null : await publicLoad;
+    const publicRegistry = publicResult !== null && 'registry' in publicResult ? publicResult.registry : null;
+    const publicInfo = {
+        id: 'public',
+        kind: 'public',
+        label: PUBLIC_LABEL,
+        where: '',
+        status: publicResult === null ? 'off' : publicRegistry !== null ? 'ok' : 'failed',
+        count: publicRegistry?.plugins.length ?? 0,
+        skipped: 0,
+        locked: config.policy.publicCatalog === false,
+        ...(publicResult !== null && 'error' in publicResult
+            ? { error: { code: 'network', detail: (publicResult.error instanceof Error ? publicResult.error.message : String(publicResult.error)).slice(0, 400) } }
+            : {}),
+    };
+    const loaded = extras.filter(extra => extra.registry !== null);
+    if (publicRegistry === null && loaded.length === 0) {
+        const sources = [...(publicResult === null ? [] : [publicInfo]), ...extras.map(extra => extra.info)];
+        // The public catalog's own explanation reads best when it is the only
+        // source there is; otherwise name the first thing that broke.
+        const message = publicResult !== null && 'error' in publicResult && config.extras.length === 0
+            ? (publicResult.error instanceof Error ? publicResult.error.message : String(publicResult.error))
+            : sources.map(source => `${source.id}: ${source.error?.code ?? 'off'}${source.error?.detail ? ` ${source.error.detail}` : ''}`).join(' · ');
+        throw new CatalogLoadError(message === '' ? 'no catalog is available' : message, sources);
+    }
+    const inputs = [publicRegistry, ...extras.map(extra => extra.registry)];
+    const stamp = JSON.stringify([config.policy.allow, config.policy.deny, config.policy.pins, publicInfo, extras.map(extra => extra.info)]);
+    if (lastMerged !== null && lastMerged.allow === stamp
+        && lastMerged.inputs.length === inputs.length && lastMerged.inputs.every((value, index) => value === inputs[index])) {
+        return lastMerged.out;
+    }
+    const out = mergeSources({
+        publicRegistry,
+        publicInfo: publicResult === null ? null : publicInfo,
+        extras,
+        allow: config.policy.allow,
+        deny: config.policy.deny,
+        pins: config.policy.pins,
+    });
+    lastMerged = { inputs, allow: stamp, out };
+    return out;
+}
+/**
+ * The snapshot this source may revalidate, from memory or from disk.
+ *
+ * Read inside the source loop, not once for the whole list: the first source
+ * can fail and a later one still have a saved body. A disk record is parsed
+ * again here; a shape that is no longer a catalog is a miss, not an error,
+ * and the unusable file is discarded so the next start does not re-read it.
+ */
+function reusableFor(key) {
+    const memory = servedByKey.get(key);
+    if (memory !== undefined)
+        return memory;
+    const disk = readServed(key);
+    if (disk === null)
+        return null;
+    try {
+        const snapshot = {
+            key: disk.key,
+            etag: disk.etag,
+            modified: disk.modified,
+            version: disk.version,
+            data: asRegistry(disk.data),
+        };
+        servedByKey.set(key, snapshot);
+        return snapshot;
+    }
+    catch {
+        discardServed(key);
+        return null;
+    }
+}
+/** True when the origin left something a restart can send back as a validator. */
+function hasValidator(snapshot) {
+    return snapshot.etag != null || snapshot.modified != null || snapshot.version != null;
+}
+/** Remember a body the origin just confirmed. `persist` is false when the disk copy is already that body. */
+function publishServed(revision, snapshot, persist) {
+    if (revision !== catalogRevision)
+        return;
+    servedByKey.set(snapshot.key, snapshot);
+    served = snapshot;
+    // A 200 with no etag, last-modified, or npm version cannot be revalidated
+    // after a restart — writing ~20 MB would only pay for a full download later.
+    if (!persist || !hasValidator(snapshot))
+        return;
+    const record = {
+        key: snapshot.key,
+        etag: snapshot.etag,
+        modified: snapshot.modified,
+        version: snapshot.version,
+        data: snapshot.data,
+    };
+    scheduleServedWrite(record);
+}
+async function fetchCatalog(region, ownSources, catalogSources, revision) {
     const started = Date.now();
     let last;
     let attempts = 0;
@@ -173,13 +355,22 @@ export async function loadRegistry(region = activeRegion()) {
     // decided once and persisted. The catalog's published package, on the
     // registry the probe just proved reachable, is the repair that needs
     // neither the probe nor the decision to change.
-    const ownSources = routesFor(region).catalog.length;
-    const catalogSources = catalogSourcesFor(region);
     for (const [sourceIndex, source] of catalogSources.entries()) {
         const key = sourceKey(source);
+        // Once per source, not once per attempt. A retry must not parse the
+        // saved catalog a second time before the origin has answered.
+        const reusable = reusableFor(key);
         const servedBy = (data) => {
             if (sourceIndex >= ownSources) {
                 logEvent('warn', 'registry', `catalog: the ${region} sources did not answer; read the catalog package from ${key} instead (#891)`);
+            }
+            // Success is silent by default, which is what makes a slow one
+            // undiagnosable: the export says the same thing whether the market
+            // appeared in two seconds or in forty (#1181). One line above the
+            // threshold, none below it.
+            const elapsed = Date.now() - started;
+            if (elapsed >= SLOW_CATALOG_MS) {
+                logEvent('info', 'registry', `catalog: ${key} answered in ${(elapsed / 1000).toFixed(1)}s after ${String(attempts)} request attempt(s)`);
             }
             return data;
         };
@@ -193,16 +384,17 @@ export async function loadRegistry(region = activeRegion()) {
                 // A validator only ever goes back to the source that issued it.
                 // Carried across a region switch it could earn a "not modified" from
                 // an origin whose body we have never seen.
-                const reusable = served?.key === key ? served : null;
                 if (source.kind === 'npm') {
                     const { version, data } = await catalogFromPackage(source.registry, source.pkg, reusable?.version ?? undefined);
                     // `data === null` means the published version is the one in hand.
-                    if (data === null && reusable !== null)
+                    if (data === null && reusable !== null) {
+                        publishServed(revision, { key, etag: null, modified: null, version, data: reusable.data }, false);
                         return servedBy(reusable.data);
+                    }
                     if (data === null)
                         throw new Error('the catalog package reported no change with nothing to reuse');
                     const parsed = asRegistry(data);
-                    served = { key, etag: null, modified: null, version, data: parsed };
+                    publishServed(revision, { key, etag: null, modified: null, version, data: parsed }, true);
                     return servedBy(parsed);
                 }
                 // ETag first: it is exact, while a date has one-second resolution and
@@ -236,14 +428,21 @@ export async function loadRegistry(region = activeRegion()) {
                     // otherwise surface as a confusing parse error on an empty body.
                     if (reusable === null)
                         throw new Error('the catalog answered "not modified" with nothing to revalidate');
+                    publishServed(revision, {
+                        key,
+                        etag: reusable.etag,
+                        modified: reusable.modified,
+                        version: null,
+                        data: reusable.data,
+                    }, false);
                     return servedBy(reusable.data);
                 }
                 if (!res.ok)
                     throw new Error(`HTTP ${String(res.status)}`);
                 const data = asRegistry(JSON.parse(new TextDecoder().decode(await readBodyWhileProgressing(res, BODY_STALL_TIMEOUT_MS))));
-                served = {
+                publishServed(revision, {
                     key, etag: res.headers.get('etag'), modified: res.headers.get('last-modified'), version: null, data,
-                };
+                }, true);
                 return servedBy(data);
             }
             catch (error) {

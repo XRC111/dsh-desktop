@@ -4,8 +4,10 @@
  * dist-tag for registry installs — with a TTL cache.
  */
 import { type Channel } from './channels.ts';
+import { type NpmManifestFacts } from './discovery-compatibility.ts';
 import { type CatalogReleaseSource } from './release-updates.ts';
 import type { GitToNpmMigration, NpmRenameMigration } from './source-migration.ts';
+import { versionMaturity, type NpmPackument } from './release-candidates.ts';
 export interface UpdateStatus {
     /**
      * `generation` is a `link:` the desktop host wrote (#497): the host
@@ -23,8 +25,20 @@ export interface UpdateStatus {
      * as "there is an upgrade" and labels a button accordingly.
      */
     updateAvailable: boolean;
+    /** Source lookup failed; notification surfaces may retain a previous confirmed result. */
+    checkError?: 'unavailable';
+    /** The upstream check failed, so this row does not establish that the plugin is current. */
+    checkFailed?: true;
     /** Exact mature npm stable target for Desktop; `latest` remains the registry tag. */
     eligibleVersion?: string;
+    /** Exact older release confirmed to support the running host. */
+    compatibleVersion?: string;
+    /** The offered release requires a different host; no eligible compatible upgrade is known. */
+    hostUpdateBlocked?: {
+        version: string;
+        requirement: string | null;
+        hostVersion: string;
+    };
     /**
      * HEAD of the chosen line for a floating git install whose repository has
      * moved without publishing: newer commits exist (current ≠ latest) but the
@@ -81,6 +95,18 @@ export interface UpdateStatus {
         estimated?: true;
     };
     /**
+     * An update exists, but ANOTHER release already in this profile's lockfile
+     * is still inside the safety wait, and pnpm refuses every change until it is
+     * past (#1252). Separate from {@link heldUpdate}, which is about this
+     * plugin's own target. `readyAt` is null when the end time is unknown.
+     * `updateAvailable` is false while this is set.
+     */
+    profileBlocked?: {
+        name: string;
+        version: string;
+        readyAt: string | null;
+    };
+    /**
      * The version this package's channel points at, when it differs from what
      * is installed and is NOT newer.
      *
@@ -99,6 +125,19 @@ export interface UpdateStatus {
      */
     channelSwitch?: string;
 }
+/** Compatibility facts for the running host, not the installed plugin. */
+export interface UpdateHostCompatibility {
+    version: string;
+    packages: ReadonlySet<string>;
+    lookupVersion(name: string, version: string): Promise<NpmManifestFacts | null>;
+}
+/**
+ * Search a verified package history only after the ordinary update target has
+ * been proved incompatible. An unknown history is not the same as no match.
+ * Cap the search at the target already selected by release-age/channel policy;
+ * it must never turn an update into a downgrade or leave that release line.
+ */
+export declare function compatibleUpdateInHistory(packument: NpmPackument, name: string, installed: string, target: string, registryLatest: string | null, host: Pick<UpdateHostCompatibility, 'version' | 'packages'>, stableOnly: boolean, maturity?: Parameters<typeof versionMaturity>[3], now?: number): string | null | undefined;
 /**
  * Whether a direct dependency is a plugin the update channel can apply (#793).
  *
@@ -228,6 +267,8 @@ export declare function latestPublishedRecently(name: string, windowMs?: number)
  */
 export declare function versionOnChannel(name: string, channel: Channel, stable: string | null): Promise<string | null>;
 export declare function fetchNpmLatest(name: string): Promise<string | null>;
+/** What the registry itself calls `latest`, whatever a pin says (the desktop path checks the registry's identity against it). */
+export declare function fetchRegistryLatest(name: string): Promise<string | null>;
 /**
  * The newest build above `installed` that some tag other than `latest`
  * points at, or null (#867).
@@ -237,7 +278,15 @@ export declare function fetchNpmLatest(name: string): Promise<string | null>;
  * without the market volunteering anyone's prerelease as an update.
  */
 export declare function newerPrereleaseFor(name: string, installed: string | null): Promise<string | null>;
-/** Per-plugin update checks; a failed check reports no update rather than failing the listing. */
+/**
+ * Mark the updates a known profile-level blocker would turn into a failed
+ * click (#1252). Applied to what is served, not to the cached registry
+ * answer, so a blocker learned a second ago and one that just ended both show
+ * on the very next read without another round of registry traffic.
+ * @param holds - which offered updates the blocker stops; every one by default.
+ */
+export declare function applyProfileBlockers(statuses: Record<string, UpdateStatus>, activeProfileDir: string, now?: number, holds?: (name: string) => boolean): Record<string, UpdateStatus>;
+/** Check each plugin independently so a failed lookup leaves the other results usable. */
 export declare function checkUpdates(profile: string, force?: boolean, explicitDir?: string, 
 /**
  * Packages that follow a release channel instead of plain `latest`. Only
@@ -270,4 +319,5 @@ catalogNpmByRepo?: ReadonlyMap<string, string>,
 options?: {
     holdYoungReleases?: boolean;
     releaseSources?: ReadonlyMap<string, CatalogReleaseSource>;
+    hostCompatibility?: UpdateHostCompatibility;
 }): Promise<Record<string, UpdateStatus>>;

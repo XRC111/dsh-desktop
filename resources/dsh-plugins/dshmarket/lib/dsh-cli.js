@@ -8,7 +8,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { logEvent } from './log.js';
 import { createProgressTracker } from './ndjson.js';
@@ -16,7 +16,7 @@ import { pluginArgsFor } from './pnpm-compat.js';
 import { createOutputBuffer } from './proc-text.js';
 import { isDshProfileName, profileDir } from './profile.js';
 import { activeRegion, DEFAULT_NPM_REGISTRY, routesFor } from './regions.js';
-import { NPM_NAME_RE } from './sources.js';
+import { githubCommitOfTarget, githubTargetAtCommit, NPM_NAME_RE } from './sources.js';
 import { fetchNpmLatest } from './updates.js';
 // 15 min default (slow networks + git installs), overridable for CI/tests.
 // (#6 by @qichuang321.)
@@ -749,6 +749,34 @@ export function probePnpm() {
         return probePnpmOnPath();
     return probeHostPackageManager().then(ready => ready ? true : probePnpmOnPath());
 }
+/**
+ * The cwd to hand a provisioning child.
+ *
+ * `corepack enable`, `npm i -g` and `npm prefix -g` read no project files, so
+ * they gain nothing from inheriting this process's directory — and a host
+ * whose boot directory was deleted loses everything to it: the child dies
+ * inside `getcwd()` before running a line of its own logic, which is how a
+ * one-click setup ended up reporting `npm -g: exit=7` with `syscall:
+ * 'uv_cwd'` (#1270).
+ *
+ * A readable directory is still inherited unchanged, so a healthy machine
+ * behaves exactly as before, including the per-project `.npmrc` npm would
+ * read from it. Only an unreadable one is replaced, and then with a directory
+ * that exists by definition.
+ *
+ * `process.cwd()` throws instead of returning a stale path, so the call
+ * itself is the test.
+ * @returns `undefined` to inherit, or a directory that is known to exist.
+ */
+export function provisionCwd() {
+    try {
+        process.cwd();
+        return undefined;
+    }
+    catch {
+        return tmpdir();
+    }
+}
 /** Probe `pnpm --version` on PATH. */
 function probePnpmOnPath() {
     if (pnpmReady)
@@ -779,6 +807,7 @@ function runQuiet(file, args, timeoutMs) {
             env: spawnEnv(),
             stdio: ['ignore', 'pipe', 'pipe'],
             viaShell: winCmdShim,
+            cwd: provisionCwd(),
         });
         const output = createOutputBuffer(8 * 1024);
         const timer = setTimeout(() => killChild(child), timeoutMs);
@@ -894,11 +923,29 @@ function hostPackageManagerHint() {
  * @returns a bilingual, actionable hint, or undefined when unrecognized.
  */
 export function provisionHint(corepackOutput, npmOutput, npmFound = true, probeFailure = null) {
+    // npm started and then could not read the directory it was started in: the
+    // host's own cwd had been deleted, so `getcwd()` failed before npm reached
+    // any of its logic (#1270). Nothing is missing and nothing is
+    // misconfigured, which makes every PATH-shaped hint below — install pnpm,
+    // start from a terminal, set PNPM_HOME — advice for a problem this user
+    // does not have. `provisionCwd` now keeps a dead directory from being
+    // inherited in the first place, so reaching this means the cwd went away
+    // after the spawn; naming it is still the only accurate thing to say.
+    if (/syscall:\s*['"]uv_cwd['"]/.test(`${corepackOutput}\n${npmOutput}`)) {
+        return '这台机器上 dsh 进程启动时的工作目录已经被删掉了，所以 npm 还没跑到自己的逻辑就退了（`syscall: \'uv_cwd\'` 是取当前目录失败，不是找不到文件）。这不是 pnpm 的问题，也不是 PATH 的问题，装什么都修不好。请从一个存在的目录重启 dsh：launchd / systemd 托管的部署把工作目录指到一个确定存在的目录（例如 /tmp），或者先在终端 cd 到任意存在的目录再启动 / The directory this dsh process was started in no longer exists, so npm exited inside `getcwd()` before reaching any of its own logic (`syscall: \'uv_cwd\'` — reading the current directory failed, nothing is missing on disk). This is not a pnpm problem and not a PATH problem, and no install can fix it. Restart dsh from a directory that exists: for launchd/systemd deployments point the working directory at one that does (e.g. /tmp), or `cd` somewhere real before starting it';
+    }
     // Node itself unreachable: pointing the user back at this same button
     // would be a dead end (#32). `npmFound` answers this from disk, so it
     // holds on a Windows console that reports the same thing in a codepage we
-    // cannot read (#167); the ENOENT match stays for callers without it.
-    if (!npmFound || (/ENOENT/.test(corepackOutput) && /ENOENT/.test(npmOutput))) {
+    // cannot read (#167).
+    //
+    // The ENOENT pair stays as a fallback for callers that do not pass
+    // `npmFound`, but it now has to be a spawn-level miss — `spawn npm ENOENT`,
+    // the shape a command that was never found produces. Matching the bare
+    // word is how a genuine `spawn corepack ENOENT` got ANDed with npm's
+    // `uv_cwd` ENOENT: two unrelated meanings on one token (#1270).
+    const spawnMissed = (output, tool) => output.includes(`spawn ${tool} ENOENT`);
+    if (!npmFound || (spawnMissed(corepackOutput, 'corepack') && spawnMissed(npmOutput, 'npm'))) {
         // The searched list is spelled out because the previous wording named
         // only the Node directory, which was both incomplete and unhelpful: a
         // user who HAD installed pnpm could not tell whether we looked in the
@@ -971,20 +1018,59 @@ export const BOOT_ID = `${String(process.pid)}-${String(Date.now())}`;
  * it (defense in depth on top of per-route validation — the win32 bare-dsh
  * fallback runs through a shell). Suggested in #16 by @anupamme.
  *
- * `^`, `~` and `=` are intentionally allowed: restore/install flows turn
- * manifest specs such as "dsh-better-sidebar": "^0.14.0" into targets like
+ * `^`, `~` and `=`: restore/install flows turn manifest specs such as
+ * "dsh-better-sidebar": "^0.14.0" into targets like
  * `dsh-better-sidebar@^0.14.0`, and regex-valid semver ranges must not be
  * mistaken for shell injection (whitespace and shell metacharacters remain
  * rejected — the win32 bare-dsh fallback is the reason to keep them out).
+ *
+ * `&` is deliberately absent: a bare `&` backgrounds the child and must stay
+ * rejected. The one shape that needs it — pnpm's monorepo selector,
+ * `#<ref>&path:/packages/x` — is admitted by `isSafePluginTarget` instead.
  */
 export const TARGET_RE = /^[A-Za-z0-9@:./_#+~^=-]+$/;
+/** A managed add may also carry one canonical GitHub commit and subdirectory. */
+export function acceptsManagedAddTarget(target) {
+    if (TARGET_RE.test(target))
+        return true;
+    if (!target.startsWith('github:') || !target.includes('&path:/'))
+        return false;
+    const sha = githubCommitOfTarget(target);
+    return sha !== null && githubTargetAtCommit(target, sha) === target;
+}
+/** pnpm's monorepo selector inside a git target: `&path:/<subdirectory>`. */
+const GIT_SUBPATH_SELECTOR_RE = /^&path:\/[A-Za-z0-9._\-/]*$/;
+/**
+ * Whether one plugin target is safe to hand to a spawned pnpm.
+ *
+ * A target is safe when `TARGET_RE` accepts it whole, or when it is that same
+ * allowlisted head followed only by `&path:` selectors. pnpm spells a
+ * monorepo subdirectory as `github:owner/repo#<ref>&path:/packages/x`, which
+ * `TARGET_RE` alone rejects — every GitHub subpath install then failed as
+ * "unsafe plugin target".
+ *
+ * @param target - the last argv element the caller built.
+ * @returns true when no segment could be read as a shell separator.
+ */
+export function isSafePluginTarget(target) {
+    if (TARGET_RE.test(target))
+        return true;
+    if (!target.includes('&'))
+        return false;
+    // Every `&` must OPEN a selector: a trailing `&`, `&&`, or `& ` leaves a
+    // segment that is not one, and the head itself still has to pass TARGET_RE.
+    const [head = '', ...selectors] = target.split('&');
+    if (!TARGET_RE.test(head))
+        return false;
+    return selectors.every(selector => GIT_SUBPATH_SELECTOR_RE.test(`&${selector}`));
+}
 /** Mutating pnpm commands get the structured reporter appended. */
 const NDJSON_COMMANDS = new Set(['add', 'remove', 'install', 'update']);
 /** Apply profile-specific pnpm compatibility and the structured reporter. */
 function preparePluginArgs(profileDirectory, pluginArgs) {
     let args = pluginArgsFor(profileDirectory, [...pluginArgs]);
     const target = args[args.length - 1] ?? '';
-    if (!TARGET_RE.test(target)) {
+    if (!isSafePluginTarget(target)) {
         return { error: `unsafe plugin target rejected: ${JSON.stringify(target)}` };
     }
     if (NDJSON_COMMANDS.has(args[0]))
@@ -1096,7 +1182,7 @@ export function runHostPnpm(invocation, cwd, args) {
                 timedOut,
                 stdout: stdoutBytes.text(),
                 stderr: stderrBytes.text(),
-                cancelled: cancelRequested,
+                cancelled: cancelRequested && code !== 0,
             });
         });
     });
@@ -1177,7 +1263,7 @@ export function runDshPlugin(profile, pluginArgs) {
                 timedOut,
                 stdout: stdoutBytes.text(),
                 stderr: stderrBytes.text(),
-                cancelled: cancelRequested,
+                cancelled: cancelRequested && code !== 0,
                 ...(pnpmError !== null ? { pnpmError } : {}),
                 ...(pnpmErrorCode !== null ? { pnpmErrorCode } : {}),
                 ...(ignoredBuilds.length > 0 ? { ignoredBuilds } : {}),
@@ -1285,7 +1371,7 @@ export function createDesktopPluginRuntime(service, activeProfileDir, invokingDi
                     timedOut,
                     stdout: stdoutBytes.text(),
                     stderr: stderrBytes.text(),
-                    cancelled: active.userCancelled,
+                    cancelled: active.userCancelled && failed,
                     ...(ignoredBuilds.length > 0 ? { ignoredBuilds } : {}),
                     ...(pnpmError !== null ? { pnpmError } : {}),
                     ...(pnpmErrorCode !== null ? { pnpmErrorCode } : {}),
@@ -1345,7 +1431,7 @@ export function createDesktopPluginRuntime(service, activeProfileDir, invokingDi
         // Anywhere Labs' optional external boundary accepts exact npm targets
         // only. Every Desktop host without that boundary retains the ordinary
         // CLI grammar, including immutable Git and archive targets.
-        supportsExactRollbackTarget: target => TARGET_RE.test(target)
+        supportsExactRollbackTarget: target => acceptsManagedAddTarget(target)
             && (service.runExternalMarketPluginInstall === undefined || EXACT_NPM_TARGET_RE.test(target)),
         // The service is backed by Desktop's packaged pnpm; system discovery and
         // global provisioning are neither needed nor allowed in this mode.

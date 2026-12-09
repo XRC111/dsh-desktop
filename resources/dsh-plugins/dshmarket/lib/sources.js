@@ -158,7 +158,7 @@ export function codeloadTarball(repo, sha, proxy) {
  * still carry a prefix-proxied codeload tarball, so both spellings resolve
  * here during update, duplicate detection, and recovery.
  */
-function githubShortcut(spec) {
+export function githubShortcut(spec) {
     const shortcut = /^github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?(?:#(.*))?$/.exec(spec);
     if (shortcut === null)
         return null;
@@ -504,9 +504,27 @@ export function pinnedAllowBuildsKeys(name, spec, sha) {
  * @returns the target spec, or null when the source url is unsupported.
  */
 export function installTargetFor(entry) {
+    // An entry from an offline bundle installs from the package file that came
+    // with it. The path was resolved and checked when the catalog was read.
+    if (entry.source !== undefined && typeof entry.offlineTarball === 'string' && entry.offlineTarball !== '')
+        return `file:${entry.offlineTarball}`;
+    const hasNpm = typeof entry.npm === 'string' && NPM_NAME_RE.test(entry.npm);
+    if (entry.source !== undefined && !hasNpm && typeof entry.git === 'string' && /^git\+(?:https?|ssh):\/\//u.test(entry.git))
+        return entry.git;
     const source = parseSourceUrl(entry.url);
-    if (source === null)
-        return null;
+    if (source === null) {
+        // An entry from a catalog the organization or the user added may link to
+        // anywhere (an internal repository host, a docs page). `source` is stamped
+        // by the market after merging and never read from a catalog's own text, so
+        // its presence means "a configured catalog listed this"; the install is
+        // then an ordinary registry install of that package.
+        if (entry.source === undefined)
+            return null;
+        if (typeof entry.npm === 'string' && NPM_NAME_RE.test(entry.npm))
+            return entry.npm;
+        // No registry name: an internal repository, as normalized when the catalog was read.
+        return typeof entry.git === 'string' && /^git\+(?:https?|ssh):\/\//u.test(entry.git) ? entry.git : null;
+    }
     // The market manages its own installation and is published to npm. Keep
     // legacy catalog snapshots and self-update requests on that prebuilt
     // registry package even when the entry has not yet gained its generated
@@ -520,6 +538,39 @@ export function installTargetFor(entry) {
     if (tarball !== null)
         return tarball;
     return githubSourceTarget(source);
+}
+/** Only the catalog's own floating asset opts an existing archive into updates. */
+export function catalogReleaseSourceOf(spec, entry) {
+    if (entry.npm !== null && entry.npm !== undefined)
+        return null;
+    const source = parseSourceUrl(entry.url);
+    if (source === null || typeof entry.tarball !== 'string' || installTargetFor(entry) !== entry.tarball)
+        return null;
+    try {
+        const approved = new URL(entry.tarball);
+        const installed = new URL(spec);
+        const asset = /^\/[^/]+\/[^/]+\/releases\/latest\/download\/([A-Za-z0-9._-]+\.(?:tgz|tar\.gz))$/.exec(approved.pathname)?.[1];
+        if (asset === undefined)
+            return null;
+        for (const url of [approved, installed]) {
+            if (url.protocol !== 'https:' || url.host !== 'github.com' || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '')
+                return null;
+        }
+        const match = /^\/([^/]+\/[^/]+)\/releases\/(?:latest\/download|download\/([^/]+))\/([^/]+)$/.exec(installed.pathname);
+        if (match === null || match[1].toLowerCase() !== source.repo.toLowerCase())
+            return null;
+        const [, , tag, installedAsset] = match;
+        if (installedAsset !== asset) {
+            // A legacy filename can only add the version from its own stable release tag.
+            const version = /^v?(\d+\.\d+\.\d+)$/.exec(tag ?? '')?.[1];
+            if (version === undefined || installedAsset !== asset.replace(/\.(?:tgz|tar\.gz)$/, extension => `-${version}${extension}`))
+                return null;
+        }
+        return { repo: source.repo, asset, manifest: source.subpath === null ? 'package.json' : `${source.subpath}/package.json` };
+    }
+    catch {
+        return null;
+    }
 }
 function githubSourceTarget(source) {
     return source.subpath !== null

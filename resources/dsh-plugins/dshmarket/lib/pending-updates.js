@@ -25,6 +25,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { logEvent } from './log.js';
 import { readInstalledManifest, readInstalledVersion, readManifestDeps, readProfileBundles } from './profile.js';
+import { compareVersions } from './updates.js';
 const STATE_VERSION = 1;
 /**
  * The per-profile journal file.
@@ -55,7 +56,7 @@ export class PendingUpdateJournal {
     begin(input) {
         const state = this.read();
         const existing = state.operations.find(entry => entry.profile === input.profile && entry.name === input.name);
-        if (existing !== undefined) {
+        if (existing !== undefined && existing.attempts < MAX_AUTO_REPAIR_ATTEMPTS) {
             Object.assign(existing, input, { step: 'removing', startedAt: new Date().toISOString() });
             this.write(state);
             return existing;
@@ -67,6 +68,10 @@ export class PendingUpdateJournal {
             attempts: 0,
             startedAt: new Date().toISOString(),
         };
+        // A new update after giving up gets fresh attempts and a new identity.
+        // A Tasks panel still showing the old notice cannot dismiss this update.
+        if (existing !== undefined)
+            state.operations.splice(state.operations.indexOf(existing), 1);
         state.operations.push(record);
         this.write(state);
         return record;
@@ -99,6 +104,39 @@ export class PendingUpdateJournal {
             return;
         this.write({ version: STATE_VERSION, operations: remaining });
     }
+    /** Only an explicit dismissal of this exhausted update may retire the record. */
+    dismissAbandoned(profile, name, id) {
+        const state = this.read(true);
+        const index = state.operations.findIndex(entry => entry.id === id && entry.name === name
+            && entry.profile === profile && entry.attempts >= MAX_AUTO_REPAIR_ATTEMPTS);
+        if (index === -1)
+            return false;
+        state.operations.splice(index, 1);
+        this.write(state);
+        return true;
+    }
+    /** Keep the task actionable across starts, but emit the terminal error just once. */
+    reportAbandoned(id, report, lastFailure) {
+        const state = this.read();
+        const entry = state.operations.find(record => record.id === id);
+        if (entry === undefined || entry.attempts < MAX_AUTO_REPAIR_ATTEMPTS)
+            return;
+        const reason = gaveUpCopy(entry.name, entry.attempts);
+        report.failed.push({ name: entry.name, reason, cause: 'abandoned' });
+        report.abandoned.push(entry.name);
+        if (entry.abandonmentReported !== true) {
+            entry.abandonmentReported = true;
+            // A read-only profile can still show its outstanding task. Retry the
+            // log marker on a later start when it can be recorded durably.
+            try {
+                this.write(state);
+            }
+            catch {
+                return;
+            }
+            logEvent('error', 'update-repair', lastFailure === undefined ? reason : `${reason} (${lastFailure})`);
+        }
+    }
     /** Count a start that could not settle it, without forgetting the record. */
     bump(id) {
         const state = this.read();
@@ -108,7 +146,7 @@ export class PendingUpdateJournal {
         record.attempts += 1;
         this.write(state);
     }
-    read() {
+    read(forDismissal = false) {
         try {
             const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
             if (parsed !== null && parsed.version === STATE_VERSION && Array.isArray(parsed.operations)) {
@@ -120,8 +158,15 @@ export class PendingUpdateJournal {
                     && typeof entry.name === 'string');
                 return { version: STATE_VERSION, operations };
             }
+            if (forDismissal)
+                throw new Error('Unrecognized pending update journal');
         }
-        catch { /* missing, unreadable, or corrupt: nothing can be repaired from it */ }
+        catch (error) {
+            // Startup can skip an unreadable journal. A user clearing a visible task
+            // must be able to retry instead of getting a false success.
+            if (forDismissal && error.code !== 'ENOENT')
+                throw error;
+        }
         return { version: STATE_VERSION, operations: [] };
     }
     /** Same-directory replace: a crash mid-write leaves the previous journal, not half a record. */
@@ -184,7 +229,15 @@ export const REPAIR_INSTALL_TIMEOUT_MS = 300_000;
 export const MAX_AUTO_REPAIR_ATTEMPTS = 3;
 /** What the user is told once the cap is reached: what, why, and what to do. */
 function gaveUpCopy(name, attempts) {
-    return `${name} 还没装回来：之前 ${String(attempts)} 次启动都没能装好，市场不再自动重试。请到「设置 → 插件」重新安装它 / ${name} is still missing: ${String(attempts)} starts could not reinstall it, so the market stopped retrying — reinstall it from Settings → Plugins`;
+    return `${name} 连续 ${String(attempts)} 次启动未能装好，已停止自动重试。仍需要时可从「设置 → 插件」重新安装，也可清除这条记录。 / ${name} could not be restored after ${String(attempts)} starts. Automatic retries stopped. Reinstall it from Settings → Plugins if needed, or clear this record.`;
+}
+function errorCodeOf(error) {
+    const code = error?.code;
+    return typeof code === 'string' ? code : undefined;
+}
+/** The manager's own code, when it named one, so a log line says why and not just "refused". */
+function withCode(message, code) {
+    return code === undefined ? message : `${message} [${code}]`;
 }
 function managerSucceeded(result) {
     return result.application === 'applied'
@@ -272,43 +325,76 @@ export async function repairInterruptedUpdates(options) {
     const journal = options.journal ?? PendingUpdateJournal.forProfile(options.profileDirectory);
     const report = { reinstalled: [], finished: [], failed: [], abandoned: [] };
     const pending = journal.list().filter(entry => entry.profile === options.profile);
+    report.recordIds = new Map(pending.map(entry => [entry.name, entry.id]));
     for (const entry of pending) {
         const installed = readInstalledVersion(options.profile, entry.name, options.profileDirectory);
         const settled = composed(options.profile, options.profileDirectory, entry.name);
         // Settled means every half agrees: the build is on disk, the profile
         // declares it, and a bundle-layer package is listed as one. "On disk but
         // no longer composed" is the interrupted removal itself, so it falls
-        // through to the reinstall.
-        if (installed !== null && settled && (entry.to === '' || installed === entry.to || installed === entry.from)) {
+        // through to the reinstall. A later update that already moved an upgrade
+        // past `entry.to` (e.g. a self-update overlay or manual upgrade, #1356)
+        // has also fulfilled the interrupted update, so retire the record cleanly.
+        const surpassedTarget = installed !== null && entry.to !== ''
+            && (entry.from === '' || (compareVersions(entry.to, entry.from) ?? 0) >= 0)
+            && (compareVersions(installed, entry.to) ?? -1) >= 0;
+        if (installed !== null && settled && (entry.to === '' || installed === entry.to || installed === entry.from || surpassedTarget)) {
             journal.finish(entry.id);
             report.finished.push(entry.name);
             continue;
         }
+        if (entry.attempts >= MAX_AUTO_REPAIR_ATTEMPTS) {
+            journal.reportAbandoned(entry.id, report);
+            continue;
+        }
         if (installed !== null && settled) {
+            const reason = `installed version ${installed} is neither ${entry.from || 'the previous build'} nor ${entry.to || 'the requested build'}`;
             journal.bump(entry.id);
+            if (entry.attempts + 1 >= MAX_AUTO_REPAIR_ATTEMPTS) {
+                journal.reportAbandoned(entry.id, report, reason);
+                continue;
+            }
             report.failed.push({
                 name: entry.name,
-                reason: `installed version ${installed} is neither ${entry.from || 'the previous build'} nor ${entry.to || 'the requested build'}`,
+                cause: 'version-changed',
+                reason,
             });
             continue;
         }
-        if (entry.attempts >= MAX_AUTO_REPAIR_ATTEMPTS) {
-            // Not bumped: the count is already the reason this start does nothing,
-            // and growing it would re-log the same sentence on every boot.
-            if (entry.attempts === MAX_AUTO_REPAIR_ATTEMPTS) {
-                logEvent('error', 'update-repair', gaveUpCopy(entry.name, entry.attempts));
-            }
-            report.failed.push({ name: entry.name, reason: gaveUpCopy(entry.name, entry.attempts) });
-            report.abandoned.push(entry.name);
-            continue;
-        }
         const spec = entry.to === '' ? entry.spec : `${entry.name}@${entry.to}`;
+        let cause = 'unknown';
+        let lastCode;
         try {
             // The interrupted update may have died holding the profile lock; its
             // owner is gone by now, and without this the install below waits out
             // the whole timeout on every start.
             clearStaleProfileLock(options.profileDirectory);
-            const result = await withDeadline(options.manager.installBundle(spec, { requestId: randomUUID() }), options.timeoutMs ?? REPAIR_INSTALL_TIMEOUT_MS, `reinstall ${spec}`);
+            const timeoutMs = options.timeoutMs ?? REPAIR_INSTALL_TIMEOUT_MS;
+            const install = () => withDeadline(options.manager.installBundle(spec, { requestId: randomUUID() }), timeoutMs, `reinstall ${spec}`);
+            let result;
+            try {
+                result = await install();
+            }
+            catch (error) {
+                if (errorCodeOf(error) !== 'already-installed')
+                    throw error;
+                result = { application: 'failed', error };
+            }
+            if (result.application === 'failed' && errorCodeOf(result.error) === 'already-installed'
+                && options.manager.removeBundle !== undefined) {
+                // The same two steps the normal update takes (#896): the interrupted
+                // update stopped before its removal landed, so the dependency is
+                // still declared and `add` is refused. Finish the removal, then add.
+                const removed = await withDeadline(options.manager.removeBundle(entry.name), timeoutMs, `remove ${entry.name}`);
+                if (removed.application === 'failed' || removed.application === 'cancelled') {
+                    lastCode = errorCodeOf(removed.error);
+                    cause = 'refused';
+                    throw new Error(withCode(`the desktop app could not remove the old build first (${removed.application})`, lastCode));
+                }
+                journal.mark(entry.id, 'installing');
+                result = await install();
+            }
+            lastCode = errorCodeOf(result.error);
             if (!managerSucceeded(result)) {
                 // A failed application can still be a written package: pnpm may have
                 // installed the new build while only the live start failed — which is
@@ -316,14 +402,30 @@ export async function repairInterruptedUpdates(options) {
                 // authority, not the application stage.
                 const after = readInstalledVersion(options.profile, entry.name, options.profileDirectory);
                 if (after === null || (entry.to !== '' && after !== entry.to)) {
-                    throw new Error(`the desktop app refused the reinstall (${result.application})`);
+                    // The update never landed but the build from before is installed and
+                    // loaded: nothing is broken and nothing is left to repair, so this
+                    // is neither a refusal nor a reason to count toward giving up. The
+                    // user can run the update again from the market.
+                    if (entry.from !== '' && after === entry.from && composed(options.profile, options.profileDirectory, entry.name)) {
+                        journal.finish(entry.id);
+                        report.failed.push({
+                            name: entry.name,
+                            cause: 'kept-old',
+                            reason: withCode(`still on ${after}; the update to ${entry.to || spec} did not run (${result.application})`, lastCode),
+                        });
+                        logEvent('warn', 'update-repair', withCode(`${entry.name}: the interrupted update did not finish and ${after} is still installed and loaded; the update can be retried from the market (${result.application})`, lastCode));
+                        continue;
+                    }
+                    cause = 'refused';
+                    throw new Error(withCode(`the desktop app refused the reinstall (${result.application})`, lastCode));
                 }
                 // The files landing is not the same answer as the plugin loading:
                 // this manager failed at the application stage, which is the step
                 // that writes `dsh.profile.bundles` (#928). Finishing here cleared
                 // the record for a package the host still would not compose.
                 if (!composed(options.profile, options.profileDirectory, entry.name)) {
-                    throw new Error(`the desktop app wrote ${after} but did not compose it — no dsh.profile.bundles row`);
+                    cause = 'not-composed';
+                    throw new Error(withCode(`the desktop app wrote ${after} but did not compose it — no dsh.profile.bundles row`, lastCode));
                 }
                 journal.finish(entry.id);
                 report.reinstalled.push(entry.name);
@@ -337,7 +439,11 @@ export async function repairInterruptedUpdates(options) {
         catch (error) {
             journal.bump(entry.id);
             const reason = error instanceof Error ? error.message : String(error);
-            report.failed.push({ name: entry.name, reason });
+            if (entry.attempts + 1 >= MAX_AUTO_REPAIR_ATTEMPTS) {
+                journal.reportAbandoned(entry.id, report, reason);
+                continue;
+            }
+            report.failed.push({ name: entry.name, reason, cause: error instanceof DeadlineExceeded ? 'timeout' : cause });
             logEvent('error', 'update-repair', `${entry.name}: could not finish the interrupted update (${reason}); the next start will try again`);
         }
     }

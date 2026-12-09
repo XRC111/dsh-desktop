@@ -10,6 +10,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type PluginCommandRuntime } from './dsh-cli.ts';
 import { type AgentsLookup } from './agents.ts';
+import type { StartupRepairSnapshot } from './startup-repair-report.ts';
 import { type Channel } from './channels.ts';
 import { type Region } from './regions.ts';
 import { type LoaderEntry } from './themes.ts';
@@ -32,6 +33,8 @@ export interface MarketHost {
         dispose(): Promise<unknown> | void;
     };
     on?(event: string, callback: (payload: unknown) => void): () => void;
+    /** Service lookup; the host context has it, test doubles may not. */
+    get?(name: string): unknown;
     logger?: {
         info?(message: string): void;
         warn(message: string): void;
@@ -62,6 +65,10 @@ export interface HostPluginActivation {
 export interface MarketConfig {
     /** Profile the market installs into; matches the profile serving this UI. */
     profile: string;
+    /** Read the official Desktop profile's startup repair results. */
+    startupRepair?: () => StartupRepairSnapshot;
+    /** Dismiss one exhausted update in this profile by its journal record ID. */
+    dismissStartupRepair?: (name: string, repairId: string) => void;
     /** Host-authoritative profile directory; ordinary DSH derives it from DSH_HOME. */
     profileDirectory?: string;
     /** Installation-owned bundles live beside this host, outside the Desktop profile. */
@@ -120,11 +127,19 @@ export interface MarketConfig {
         launcherNow: () => string;
     };
 }
+/**
+ * Forget the version read from disk. Called when the routes unload: a module
+ * the host did not replace (its file did not change) stays loaded across an
+ * in-process reload (src/self-reload.ts), and the instance that comes next
+ * must report the package.json that is on disk now, not the one it started
+ * beside.
+ */
+export declare function forgetMarketVersion(): void;
 export declare function marketVersion(): string;
 /**
  * Register the market's HTTP routes.
  * @param host - Acquired webServer + shell services.
  * @param config - Validated market configuration.
- * @returns Disposer removing every registered route.
+ * @returns Disposer removing every registered route and draining queued cache writes.
  */
-export declare function mountMarketRoutes(host: MarketHost, config: MarketConfig, commandRuntime?: PluginCommandRuntime, agentsLookup?: AgentsLookup, hostActivation?: HostPluginActivation): () => void;
+export declare function mountMarketRoutes(host: MarketHost, config: MarketConfig, commandRuntime?: PluginCommandRuntime, agentsLookup?: AgentsLookup, hostActivation?: HostPluginActivation): () => Promise<void>;

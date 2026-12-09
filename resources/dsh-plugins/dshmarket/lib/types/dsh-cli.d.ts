@@ -173,6 +173,12 @@ export interface InstallResult {
      */
     wroteNothing?: boolean;
     /**
+     * The host disposed this market plugin runtime before the command reached
+     * the package manager (for example, HMR reloaded the market mid-restore,
+     * #1358). Nothing was submitted or written by this call.
+     */
+    runtimeDisposed?: boolean;
+    /**
      * The desktop manager stopped answering, and the profile may be
      * half-updated: a removal it was asked to perform can already be on disk.
      *
@@ -194,6 +200,25 @@ export interface InstallResult {
      * an ordinary failure without parsing a sentence.
      */
     refusalCode?: string;
+    /**
+     * The desktop host refused with `bundle-in-use` after an update already
+     * settled behind a restart in this process (#1253): the answer is "restart",
+     * not "that plugin is in use".
+     */
+    needsRestart?: boolean;
+    /**
+     * The host replaced the running market itself during this run, so the
+     * instance serving the request has been disposed and anything that needs
+     * its context (the loader inventory, hot mounts) would throw. The update
+     * route answers from this result alone.
+     */
+    selfSwapped?: boolean;
+    /**
+     * The host loaded the new build into the running process itself, so the
+     * module in memory IS the new one: the update route reports it live, not
+     * "restart to apply", and does not remember it as stale.
+     */
+    liveSwap?: boolean;
     /** Package names pnpm reported as having ignored build scripts (ndjson). */
     ignoredBuilds?: string[];
     /**
@@ -238,6 +263,13 @@ export interface PluginCommandRuntime {
     /** Whether this host can execute an immutable rollback add target. */
     supportsExactRollbackTarget?(target: string): boolean;
     /**
+     * Wait for a newly mounted replacement runtime for the same profile after
+     * this runtime was disposed mid-sequence (for example, an HMR reload during
+     * backup restore, #1358). Returns the replacement's `runPlugin`, or null if
+     * no replacement mounts before `timeoutMs`.
+     */
+    waitForReplacement?(previous?: PluginRunner, timeoutMs?: number): Promise<PluginRunner | null>;
+    /**
      * Whether this runtime runs pnpm itself and therefore accepts the market's
      * own arguments — `--config.*` overrides, `--force`, `--no-frozen-lockfile`.
      *
@@ -262,6 +294,8 @@ export interface PluginCommandRuntime {
      * "nothing else is running".
      */
     busy?(): boolean;
+    /** A managed package command can still write after its caller times out. */
+    packageWritesSettled?(): boolean;
 }
 /** One running package operation, however it was started. */
 export interface DesktopPnpmHandleLike {
@@ -387,6 +421,26 @@ export declare function lastPnpmProbeFailure(): {
  */
 export declare function probePnpm(): Promise<boolean>;
 /**
+ * The cwd to hand a provisioning child.
+ *
+ * `corepack enable`, `npm i -g` and `npm prefix -g` read no project files, so
+ * they gain nothing from inheriting this process's directory — and a host
+ * whose boot directory was deleted loses everything to it: the child dies
+ * inside `getcwd()` before running a line of its own logic, which is how a
+ * one-click setup ended up reporting `npm -g: exit=7` with `syscall:
+ * 'uv_cwd'` (#1270).
+ *
+ * A readable directory is still inherited unchanged, so a healthy machine
+ * behaves exactly as before, including the per-project `.npmrc` npm would
+ * read from it. Only an unreadable one is replaced, and then with a directory
+ * that exists by definition.
+ *
+ * `process.cwd()` throws instead of returning a stale path, so the call
+ * itself is the test.
+ * @returns `undefined` to inherit, or a directory that is known to exist.
+ */
+export declare function provisionCwd(): string | undefined;
+/**
  * Provision pnpm without user involvement: corepack (ships with Node) first,
  * a global npm install as fallback.
  * @returns true when `pnpm --version` succeeds afterwards.
@@ -452,13 +506,32 @@ export declare const BOOT_ID: string;
  * it (defense in depth on top of per-route validation — the win32 bare-dsh
  * fallback runs through a shell). Suggested in #16 by @anupamme.
  *
- * `^`, `~` and `=` are intentionally allowed: restore/install flows turn
- * manifest specs such as "dsh-better-sidebar": "^0.14.0" into targets like
+ * `^`, `~` and `=`: restore/install flows turn manifest specs such as
+ * "dsh-better-sidebar": "^0.14.0" into targets like
  * `dsh-better-sidebar@^0.14.0`, and regex-valid semver ranges must not be
  * mistaken for shell injection (whitespace and shell metacharacters remain
  * rejected — the win32 bare-dsh fallback is the reason to keep them out).
+ *
+ * `&` is deliberately absent: a bare `&` backgrounds the child and must stay
+ * rejected. The one shape that needs it — pnpm's monorepo selector,
+ * `#<ref>&path:/packages/x` — is admitted by `isSafePluginTarget` instead.
  */
 export declare const TARGET_RE: RegExp;
+/** A managed add may also carry one canonical GitHub commit and subdirectory. */
+export declare function acceptsManagedAddTarget(target: string): boolean;
+/**
+ * Whether one plugin target is safe to hand to a spawned pnpm.
+ *
+ * A target is safe when `TARGET_RE` accepts it whole, or when it is that same
+ * allowlisted head followed only by `&path:` selectors. pnpm spells a
+ * monorepo subdirectory as `github:owner/repo#<ref>&path:/packages/x`, which
+ * `TARGET_RE` alone rejects — every GitHub subpath install then failed as
+ * "unsafe plugin target".
+ *
+ * @param target - the last argv element the caller built.
+ * @returns true when no segment could be read as a shell separator.
+ */
+export declare function isSafePluginTarget(target: string): boolean;
 /**
  * Run the host-supplied package manager in a profile directory.
  *

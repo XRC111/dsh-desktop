@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadRegistry, pluginCategories } from './registry.js';
-import { hotMount, hotUnmount, listHotMounts, writeDisabled } from './hot.js';
+import { hotMount, hotMountFailure, hotUnmount, isLiveFiber, listHotMounts, writeDisabled } from './hot.js';
 import { logEvent } from './log.js';
 import { loaderEntryId } from './patch.js';
 import { LifecyclePendingError, LifecycleWaitError, waitForLifecycle } from './lifecycle.js';
@@ -204,7 +204,7 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
      *
      * @returns true when a matching live entry was found and updated.
      */
-    async function setEntryDisabled(name, disabledFlag, requireLive = false, rejectPending = false) {
+    async function setEntryDisabled(name, disabledFlag, requireLive = false, rejectPending = false, keepOff) {
         const previous = [];
         try {
             let found = false;
@@ -231,14 +231,16 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
                 ? null
                 : new Set(bundleExpressionRowIds(join(activeProfileDir, 'node_modules', name)));
             for (const entry of matchingEntries(name)) {
-                if (expressionIds !== null && expressionIds.has(entry.options.id ?? ''))
+                if (expressionIds !== null && expressionIds.has(loaderEntryId(entry)))
                     continue;
                 matched = true;
+                if (!disabledFlag && keepOff?.has(loaderEntryId(entry).split(':').at(-1) ?? ''))
+                    continue;
                 if (!disabledFlag && uncertainEntries.has(entry)) {
                     throw new LifecycleWaitError('loader entry: runtime state is uncertain; retry disabling before enabling');
                 }
                 if (requireLive)
-                    previous.push({ entry, disabled: entry.options.disabled, live: entry.fiber !== undefined });
+                    previous.push({ entry, disabled: entry.options.disabled, live: isLiveFiber(entry.fiber) });
                 // Whether THIS entry's update landed, so the "-> off/on" line below is
                 // only written for a change that happened. It used to be written after
                 // a thrown update too, reading "off: fiber=true" for an entry that was
@@ -269,16 +271,16 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
                         }
                         break;
                     }
-                    const live = entry.fiber !== undefined;
+                    const live = isLiveFiber(entry.fiber);
                     if (live !== disabledFlag)
                         break;
                     await new Promise(resolvePromise => setTimeout(resolvePromise, 200));
                 }
-                if (requireLive && (entry.fiber !== undefined) === disabledFlag) {
+                if (requireLive && isLiveFiber(entry.fiber) === disabledFlag) {
                     throw new Error(`${name}: loader entry ${disabledFlag ? 'did not stop' : 'did not become live'}`);
                 }
                 if (landed) {
-                    logEvent('info', 'toggle', `${name} -> ${disabledFlag ? 'off' : 'on'}: fiber=${String(entry.fiber !== undefined)}`);
+                    logEvent('info', 'toggle', `${name} -> ${disabledFlag ? 'off' : 'on'}: fiber=${String(isLiveFiber(entry.fiber))}`);
                 }
             }
             if (!matched)
@@ -295,7 +297,7 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
                     await updateEntry(entry, disabled ?? null, true);
                     if (disabled === undefined)
                         delete entry.options.disabled;
-                    if ((entry.fiber !== undefined) !== live)
+                    if (isLiveFiber(entry.fiber) !== live)
                         throw new Error(`${name}: loader entry did not restore its previous live state`);
                 }
                 catch (rollbackError) {
@@ -328,7 +330,8 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
      * theme keeps neither: it never came up, and leaving it out of the disable
      * set is what lets the next attempt try it again.
      */
-    async function activateTheme(name) {
+    async function activateTheme(name, keepOff) {
+        const stopFailedMount = async (theme) => !listHotMounts().includes(theme) || await hotUnmount(theme);
         const themes = await installedThemeNames();
         const stopped = [];
         for (const other of themes) {
@@ -346,22 +349,37 @@ export function createThemeManager(host, profile, disabledThemes, explicitDir) {
         }
         disabledThemes.delete(name);
         writeDisabled(activeProfileDir, disabledThemes);
-        const live = listHotMounts().includes(name)
-            || await setEntryDisabled(name, false)
-            || (await hotMount(host, activeProfileDir, name)).ok;
-        if (live)
-            return true;
+        let reason;
+        if (listHotMounts().includes(name)) {
+            reason = hotMountFailure(name, activeProfileDir);
+            if (reason === null)
+                return { ok: true };
+        }
+        else {
+            if (await setEntryDisabled(name, false, false, false, keepOff))
+                return { ok: true };
+            const mount = await hotMount(host, activeProfileDir, name, keepOff);
+            if (mount.ok)
+                return { ok: true };
+            reason = mount.retained === true ? mount.reason : null;
+        }
+        const failure = reason === null ? { ok: false } : { ok: false, reason };
+        if (!await stopFailedMount(name))
+            return failure;
         for (const previous of stopped) {
             const back = previous.kind === 'hot'
                 ? (await hotMount(host, activeProfileDir, previous.name)).ok
                 : await setEntryDisabled(previous.name, false);
             if (back)
                 disabledThemes.delete(previous.name);
-            else
+            else {
                 logEvent('warn', 'theme', `${previous.name}: could not be restored after ${name} failed to start`);
+                if (previous.kind === 'hot' && !await stopFailedMount(previous.name))
+                    break;
+            }
         }
         writeDisabled(activeProfileDir, disabledThemes);
-        return false;
+        return failure;
     }
     return { installedThemeNames, setEntryDisabled, activateTheme };
 }
