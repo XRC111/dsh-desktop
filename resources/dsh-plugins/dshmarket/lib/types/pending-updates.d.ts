@@ -159,6 +159,25 @@ export declare const REPAIR_INSTALL_TIMEOUT_MS = 300000;
  */
 export declare const MAX_AUTO_REPAIR_ATTEMPTS = 3;
 /**
+ * Whether this profile is actually composed with the package.
+ *
+ * `readInstalledVersion` only looks at node_modules, and the half-removed
+ * state #928 describes is exactly "still on disk, no longer declared" —
+ * treating that as settled cleared the record while the plugin was not
+ * composed at all (#949 review). Being declared is necessary but not
+ * sufficient: a package that loads through the bundle layer is composed only
+ * when the profile lists it in `dsh.profile.bundles`, and the desktop manager
+ * can fail at its application stage AFTER writing the build and the
+ * dependency but BEFORE that row (#928) — the reporter's restart restored
+ * files and dependencies, left `dsh.profile.bundles` without the name, and
+ * the record said "recorded as finished".
+ *
+ * The row is required only of a package that declares `dsh.bundle`: a
+ * client-only package has no bundle layer to be listed in, and demanding the
+ * row of one would reinstall it on every start.
+ */
+export declare function isPackageComposed(profile: string, profileDirectory: string, name: string): boolean;
+/**
  * Drop a profile write lock whose owner is gone.
  *
  * A host killed mid-update leaves `<profile>/package.json.lock` naming a PID

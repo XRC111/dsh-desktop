@@ -25,13 +25,40 @@ export const SERVED_TMP_STALE_MS = 60 * 60 * 1000;
 let rootOverride = null;
 let diskGeneration = 0;
 let writes = Promise.resolve();
+/**
+ * Which on-disk keys {@link readServed} may use — this process only.
+ *
+ * `null` — unrestricted (normal). After {@link forgetServedAll} cannot delete
+ * the directory, this becomes an empty {@link Set}: leftover files must not
+ * keep answering conditional requests. Only a key that later writes
+ * successfully under the same generation is added back. A successful wipe
+ * restores `null`.
+ *
+ * The allowlist is not persisted. A restart with leftover files on disk
+ * starts unrestricted again (`null`); lasting forget across restarts would
+ * need a durable marker, which this cache does not keep.
+ */
+let readableKeys = null;
 /** Test hook: the next disk write throws, the way a full disk would. */
 let failWrites = false;
+/** Test hook: the next forget throws, the way a locked Windows file would. */
+let failForget = false;
 /** One sweep per directory until the root changes or the cache is forgotten. */
 let tempsSweptDir = null;
 /** Test hook. Production writes do not consult this. */
 export function setServedWritesFailForTests(fail) {
     failWrites = fail;
+}
+/** Test hook. Production forgets do not consult this. */
+export function setServedForgetFailForTests(fail) {
+    failForget = fail;
+}
+/**
+ * Test hook: `null` means unrestricted reads; a Set is the allowlist after a
+ * failed forget (empty until a later write re-admits a key).
+ */
+export function servedReadableKeysForTests() {
+    return readableKeys === null ? null : new Set(readableKeys);
 }
 /**
  * Test hook: point the cache at a throwaway directory. `null` restores the
@@ -42,6 +69,7 @@ export function setServedCacheRootForTests(root) {
     diskGeneration += 1;
     rootOverride = root;
     tempsSweptDir = null;
+    readableKeys = null;
 }
 export function servedCacheDir() {
     if (rootOverride !== null)
@@ -111,6 +139,7 @@ function maybeSweepTemps(dir) {
 }
 /** Drop a slot that will never become usable, so the next start does not re-read it. */
 export function discardServed(key) {
+    readableKeys?.delete(key);
     try {
         rmSync(servedSnapshotPath(key), { force: true });
     }
@@ -125,6 +154,8 @@ export function discardServed(key) {
  * pay another 20 MB read for the same miss.
  */
 export function readServed(key) {
+    if (readableKeys !== null && !readableKeys.has(key))
+        return null;
     const dir = servedCacheDir();
     maybeSweepTemps(dir);
     const file = servedSnapshotPath(key);
@@ -195,6 +226,13 @@ async function writeServedAsync(record, generation, dir, file) {
             return;
         }
         await rename(temp, file);
+        // Re-check after rename: a failed forget during the await must not be
+        // undone by admitting this key (or any other leftover) again.
+        if (generation !== diskGeneration) {
+            await rm(file, { force: true }).catch(() => { });
+            return;
+        }
+        readableKeys?.add(record.key);
     }
     catch (error) {
         await rm(temp, { force: true }).catch(() => { });
@@ -229,14 +267,24 @@ export function scheduleServedWrite(record) {
 export function flushServedWrites() {
     return writes;
 }
-/** Drop every slot. In-flight writes from before this call do not land. */
+/**
+ * Drop every slot. In-flight writes from before this call do not land.
+ * If the directory cannot be removed, only keys rewritten after this call
+ * in this process become readable again — leftover files must not keep
+ * answering conditional requests after the caller asked to forget. The
+ * shield does not survive a restart (see `readableKeys` above).
+ */
 export function forgetServedAll() {
     diskGeneration += 1;
     tempsSweptDir = null;
     try {
+        if (failForget)
+            throw new Error('EBUSY');
         rmSync(servedCacheDir(), { recursive: true, force: true });
+        readableKeys = null;
     }
     catch (error) {
+        readableKeys = new Set();
         const reason = error instanceof Error ? error.message : String(error);
         logEvent('warn', 'registry', `catalog: could not clear the served catalog on disk — ${reason}`);
     }

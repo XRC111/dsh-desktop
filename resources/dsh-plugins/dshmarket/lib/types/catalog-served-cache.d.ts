@@ -25,6 +25,13 @@ export interface ServedRecord {
 }
 /** Test hook. Production writes do not consult this. */
 export declare function setServedWritesFailForTests(fail: boolean): void;
+/** Test hook. Production forgets do not consult this. */
+export declare function setServedForgetFailForTests(fail: boolean): void;
+/**
+ * Test hook: `null` means unrestricted reads; a Set is the allowlist after a
+ * failed forget (empty until a later write re-admits a key).
+ */
+export declare function servedReadableKeysForTests(): Set<string> | null;
 /**
  * Test hook: point the cache at a throwaway directory. `null` restores the
  * default. Bumps the generation so any write aimed at the previous root is
@@ -59,5 +66,11 @@ export declare function readServed(key: string): ServedRecord | null;
 export declare function scheduleServedWrite(record: ServedRecord): void;
 /** Wait until scheduled writes have settled. Tests use this; loads do not. */
 export declare function flushServedWrites(): Promise<void>;
-/** Drop every slot. In-flight writes from before this call do not land. */
+/**
+ * Drop every slot. In-flight writes from before this call do not land.
+ * If the directory cannot be removed, only keys rewritten after this call
+ * in this process become readable again — leftover files must not keep
+ * answering conditional requests after the caller asked to forget. The
+ * shield does not survive a restart (see `readableKeys` above).
+ */
 export declare function forgetServedAll(): void;

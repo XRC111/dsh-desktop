@@ -28,7 +28,7 @@ One-click themes: install, switch live, no restart.
 <table>
 <tr>
 <td width="180" align="center"><a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/partners/modelgo-dark.svg"><img src="assets/partners/modelgo.svg" alt="ModelGo" width="150" height="150"></picture></a></td>
-<td>Thanks to <strong>ModelGo</strong> for sponsoring this project!<br>ModelGo provides an enterprise-grade AI model API: one API key reaches the latest mainstream models, including Claude, GPT, Gemini and DeepSeek. <strong>Sign up now for 40% off DeepSeek V4.1 Flash, and get up to $10 extra on your first top-up!</strong> Try it: <a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme">ModelGo website</a></td>
+<td>Thanks to <strong>ModelGo</strong> for sponsoring this project!<br>ModelGo provides an enterprise-grade AI model API: one API key reaches the latest mainstream models, including Claude, GPT, Gemini and DeepSeek. <strong>Sign up now for 40% off DeepSeek V4.1 Flash, and get up to $25 extra on your first top-up!</strong> Try it: <a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme">ModelGo website</a></td>
 </tr>
 <tr>
 <td width="180" align="center"><a href="https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=dsh-market&utm_medium=oss&utm_campaign=comatus_202611&utm_content=readme"><img src="assets/partners/qiniu.png" alt="Qiniu Cloud" width="150"></a></td>
@@ -37,6 +37,10 @@ One-click themes: install, switch live, no restart.
 <tr>
 <td width="180" align="center"><a href="https://api.fenno.ai/?utm_source=dsh-market&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme"><img src="assets/partners/fenno.png" alt="Fenno.ai" width="150"></a></td>
 <td>Thanks to <strong>Fenno.ai</strong> for sponsoring this project!<br>Fenno.ai is an API relay service built for coding, best known for its Codex relay. It puts GPT, Claude, Grok and other coding models behind one API key, speaks both the OpenAI and Anthropic protocols, and plugs straight into Codex, Claude Code, Cline, OpenCode and other popular coding tools. Company-to-company billing and invoicing are available for both mainland China and overseas entities. <strong>New users <a href="https://api.fenno.ai/?utm_source=dsh-market&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme">get $50 of credit for $1.99</a>; invite friends and earn up to 20% back.</strong></td>
+</tr>
+<tr>
+<td width="180" align="center"><a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/partners/cheso-dark.png"><img src="assets/partners/cheso.png" alt="Cheso" width="150"></picture></a></td>
+<td>Thanks to <a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme"><strong>Cheso, an AI creative product by Tencent</strong></a>, for sponsoring this project!<br><strong>Cheso</strong> is your AI creative companion, helping you turn ideas, files, and research into stunning presentations, posters, videos, and more. With powerful AI creation and editing capabilities, Cheso makes content creation easier and more efficient, taking you from initial ideas to polished results. Whether you're working on presentations, visual designs, or videos, Cheso empowers you to go beyond the ordinary and create content that stands out.<br><strong><a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme">New users get 2,000 free AI credits and 90% OFF their first month!</a></strong></td>
 </tr>
 <tr>
 <td width="180" align="center"><a href="https://dsh-market.hualong-ai.com/"><img src="assets/partners/hualong.png" alt="HuaLongAI" width="150"></a></td>

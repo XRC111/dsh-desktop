@@ -13,6 +13,7 @@ import { mountMarketRoutes } from './routes.js';
 import { installDesktopMarketSettings, installMarketSettings } from './settings.js';
 import { observeStartupRepair } from './startup-repair-report.js';
 import { modelAccess, registerFindPlugin, setModelAccess } from './find-plugin.js';
+import { registerMarketActionCards, registerMarketActionCardSkill } from './action-cards.js';
 import { loadRegistry } from './registry.js';
 import { setConfigPolicyPath } from './policy.js';
 import { githubPackageVersionAt } from './github-install-target.js';
@@ -526,6 +527,21 @@ export function apply(ctx, config) {
                 return undefined;
             }
         },
+    });
+    // Native DSH Action Cards (0.2.2+ / 0.2.3-alpha): lets the assistant offer a
+    // clickable community-plugin install card below answers with persistent
+    // decision state. Optional nested inject so older hosts ignore it silently.
+    ctx.inject(['actionCards'], (cardsCtx) => {
+        const actionCards = cardsCtx.actionCards;
+        if (typeof actionCards?.register !== 'function')
+            return;
+        cardsCtx.effect(() => registerMarketActionCards(actionCards, { loadRegistry: () => loadRegistry() }), 'dsh-market: action cards');
+        cardsCtx.inject(['skills'], (skillsCtx) => {
+            const skills = skillsCtx.skills;
+            if (skills === undefined)
+                return;
+            skillsCtx.effect(() => registerMarketActionCardSkill(actionCards, skills), 'dsh-market: action card skill');
+        });
     });
     // `/find-plugin` in the chat. Only hosts that ship the command registry
     // (dsh-commands) offer it; on an older host this never runs and nothing

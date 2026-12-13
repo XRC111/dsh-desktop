@@ -1029,14 +1029,21 @@ export const BOOT_ID = `${String(process.pid)}-${String(Date.now())}`;
  * `#<ref>&path:/packages/x` — is admitted by `isSafePluginTarget` instead.
  */
 export const TARGET_RE = /^[A-Za-z0-9@:./_#+~^=-]+$/;
-/** A managed add may also carry one canonical GitHub commit and subdirectory. */
+/** Pinned HTTPS git target with a pnpm monorepo subpath selector (Format 1 market index). */
+const PINNED_HTTPS_GIT_SUBPATH_RE = /^git\+https:\/\/[^@\s#]+#[0-9a-f]{40}&path:\/[A-Za-z0-9._\-/]+$/iu;
+/** A managed add may also carry one canonical GitHub or pinned HTTPS git commit and subdirectory. */
 export function acceptsManagedAddTarget(target) {
     if (TARGET_RE.test(target))
         return true;
-    if (!target.startsWith('github:') || !target.includes('&path:/'))
-        return false;
-    const sha = githubCommitOfTarget(target);
-    return sha !== null && githubTargetAtCommit(target, sha) === target;
+    if (target.startsWith('github:') && target.includes('&path:/')) {
+        const sha = githubCommitOfTarget(target);
+        return sha !== null && githubTargetAtCommit(target, sha) === target;
+    }
+    if (PINNED_HTTPS_GIT_SUBPATH_RE.test(target) && isSafePluginTarget(target)) {
+        const subpath = target.slice(target.indexOf('&path:/') + '&path:/'.length);
+        return !subpath.split('/').some(seg => seg === '' || seg === '.' || seg === '..');
+    }
+    return false;
 }
 /** pnpm's monorepo selector inside a git target: `&path:/<subdirectory>`. */
 const GIT_SUBPATH_SELECTOR_RE = /^&path:\/[A-Za-z0-9._\-/]*$/;

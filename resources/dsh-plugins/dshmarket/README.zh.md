@@ -28,7 +28,7 @@
 <table>
 <tr>
 <td width="180" align="center"><a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/partners/modelgo-dark.svg"><img src="assets/partners/modelgo.svg" alt="ModelGo" width="150" height="150"></picture></a></td>
-<td>感谢 <strong>ModelGo</strong> 赞助本项目！<br>ModelGo 提供企业级 AI 大模型 API 服务，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等最新主流 AI 模型。<strong>当前注册即享 6 折 DeepSeek V4.1 Flash，首充赠最高 $10！</strong>立即体验：<a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme">ModelGo 官网</a></td>
+<td>感谢 <strong>ModelGo</strong> 赞助本项目！<br>ModelGo 提供企业级 AI 大模型 API 服务，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等最新主流 AI 模型。<strong>当前注册即享 6 折 DeepSeek V4.1 Flash，首充赠最高 $25！</strong>立即体验：<a href="https://modelgo.ai/?utm_source=dsh-market&utm_medium=sponsorship&utm_content=readme&campaign_id=dsh-market&ad_group_id=readme">ModelGo 官网</a></td>
 </tr>
 <tr>
 <td width="180" align="center"><a href="https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=dsh-market&utm_medium=oss&utm_campaign=comatus_202611&utm_content=readme"><img src="assets/partners/qiniu.png" alt="七牛云" width="150"></a></td>
@@ -37,6 +37,10 @@
 <tr>
 <td width="180" align="center"><a href="https://api.fenno.ai/?utm_source=dsh-market&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme"><img src="assets/partners/fenno.png" alt="Fenno.ai" width="150"></a></td>
 <td>感谢 <strong>Fenno.ai</strong> 赞助了本项目！<br>Fenno.ai 是面向编程场景的 API 中转服务商，主营 Codex 中转，把 GPT、Claude、Grok 等编程模型统一到一个 API Key 下，兼容 OpenAI 与 Anthropic 双协议，可直连 Codex、Claude Code、Cline、OpenCode 等主流编程工具，支持国内及海外主体公对公结算与开票。<strong>新用户<a href="https://api.fenno.ai/?utm_source=dsh-market&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme">1.99 美元体验 50 美元额度</a>；邀请好友最高 20% 返佣，多邀多得。</strong></td>
+</tr>
+<tr>
+<td width="180" align="center"><a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/partners/cheso-dark.png"><img src="assets/partners/cheso.png" alt="Cheso" width="150"></picture></a></td>
+<td>感谢 <a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme"><strong>腾讯Cheso</strong></a> 赞助本项目！<br><strong>Cheso</strong> 是一款 AI 创意伙伴，致力于帮助用户将想法、文件和研究资料快速转化为精彩的演示文稿、海报、视频等创意内容。通过 AI 创作与编辑能力，让内容创作更加简单高效，轻松实现从创意构思到作品呈现。无论是工作汇报、视觉设计还是视频创作，Cheso 都能助你突破创意边界，打造令人眼前一亮的作品。<br><strong><a href="https://cheso.ai/agent?channel=dsh-market&source=github-readme">新用户注册即可免费领取 2,000 AI 积分，首月订阅享 90% OFF！</a></strong></td>
 </tr>
 <tr>
 <td width="180" align="center"><a href="https://dsh-market.hualong-ai.com/"><img src="assets/partners/hualong.png" alt="华龙算力" width="150"></a></td>

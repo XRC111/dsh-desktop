@@ -373,10 +373,10 @@ index 0000000..e0eb548
 +    return { [`${name}@${version}`]: [hostVersion] };
 +}
 diff --git a/resources/dsh-plugins/dshmarket/lib/routes.js b/resources/dsh-plugins/dshmarket/lib/routes.js
-index a3d4a72..18e7f64 100644
+index 6b9db16..9ce27f1 100644
 --- a/resources/dsh-plugins/dshmarket/lib/routes.js
 +++ b/resources/dsh-plugins/dshmarket/lib/routes.js
-@@ -54,6 +54,7 @@ import { resolveRegion } from './region-probe.js';
+@@ -56,6 +56,7 @@ import { resolveRegion } from './region-probe.js';
  import { acceleratedTarget, resolveHeadCommit } from './accelerate.js';
  import { mismatchedWorkspaceRoot } from './github-install-target.js';
  import { sourceWebUrl, updateNotesFor } from './changelog.js';
@@ -384,7 +384,7 @@ index a3d4a72..18e7f64 100644
  import { isCommitId } from './release-history.js';
  import { activeReleaseBlockers, headlineBlocker, releaseBlockedMessage } from './release-blockers.js';
  import { applyProfileBlockers, checkUpdates, isUpdatablePlugin, compareVersions, fetchNpmLatest, fetchRegistryLatest, invalidateUpdates, readVersionMaturity, resolveDesktopMatureUpdate, resolveGitRemoteHead, isUpgrade, latestPublishedRecently, setUpdateRegistry, versionOnChannel } from './updates.js';
-@@ -1805,8 +1806,69 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -1834,8 +1835,69 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
              logEvent('warn', 'hot-sweep', `${name}: package removed outside the market — live mount dropped`);
          }
      }

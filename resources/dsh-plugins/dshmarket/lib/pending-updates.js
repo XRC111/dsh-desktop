@@ -262,7 +262,7 @@ function managerSucceeded(result) {
  * client-only package has no bundle layer to be listed in, and demanding the
  * row of one would reinstall it on every start.
  */
-function composed(profile, profileDirectory, name) {
+export function isPackageComposed(profile, profileDirectory, name) {
     if (!Object.hasOwn(readManifestDeps(profile, profileDirectory), name))
         return false;
     const manifest = readInstalledManifest(profile, name, profileDirectory);
@@ -328,7 +328,7 @@ export async function repairInterruptedUpdates(options) {
     report.recordIds = new Map(pending.map(entry => [entry.name, entry.id]));
     for (const entry of pending) {
         const installed = readInstalledVersion(options.profile, entry.name, options.profileDirectory);
-        const settled = composed(options.profile, options.profileDirectory, entry.name);
+        const settled = isPackageComposed(options.profile, options.profileDirectory, entry.name);
         // Settled means every half agrees: the build is on disk, the profile
         // declares it, and a bundle-layer package is listed as one. "On disk but
         // no longer composed" is the interrupted removal itself, so it falls
@@ -406,7 +406,7 @@ export async function repairInterruptedUpdates(options) {
                     // loaded: nothing is broken and nothing is left to repair, so this
                     // is neither a refusal nor a reason to count toward giving up. The
                     // user can run the update again from the market.
-                    if (entry.from !== '' && after === entry.from && composed(options.profile, options.profileDirectory, entry.name)) {
+                    if (entry.from !== '' && after === entry.from && isPackageComposed(options.profile, options.profileDirectory, entry.name)) {
                         journal.finish(entry.id);
                         report.failed.push({
                             name: entry.name,
@@ -423,7 +423,7 @@ export async function repairInterruptedUpdates(options) {
                 // this manager failed at the application stage, which is the step
                 // that writes `dsh.profile.bundles` (#928). Finishing here cleared
                 // the record for a package the host still would not compose.
-                if (!composed(options.profile, options.profileDirectory, entry.name)) {
+                if (!isPackageComposed(options.profile, options.profileDirectory, entry.name)) {
                     cause = 'not-composed';
                     throw new Error(withCode(`the desktop app wrote ${after} but did not compose it — no dsh.profile.bundles row`, lastCode));
                 }
