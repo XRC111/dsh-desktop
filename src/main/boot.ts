@@ -235,6 +235,24 @@ async function startService(): Promise<void> {
   // 这样 Harness 沙箱起的 shell 不会每次都弹一个可见窗口（详见 win-console.ts）
   ensureHiddenConsole();
 
+  // 启动阶段计时。日志里只有「总耗时」时，无从判断该优化哪一段；把耗时按阶段摊开，
+  // 下一次启动就能看出瓶颈在运行时准备、插件落位，还是 dsh 自己起得慢。
+  // 键是阶段名，值是毫秒；末尾汇总成一行，见 reportBootTimings()。
+  const bootTimings: Array<[string, number]> = [];
+  const bootStarted = Date.now();
+  let bootMark = bootStarted;
+  const lap = (label: string): void => {
+    const now = Date.now();
+    bootTimings.push([label, now - bootMark]);
+    bootMark = now;
+  };
+  const reportBootTimings = (): void => {
+    log(
+      `启动阶段：${bootTimings.map(([k, v]) => `${k} ${v}ms`).join(' · ')}` +
+        ` · 合计 ${Date.now() - bootStarted}ms`,
+    );
+  };
+
   // 运行时落位：打包态首选安装目录，缺失则从 tar 解压到用户数据目录
   let runtimeDir: string;
   try {
@@ -249,6 +267,7 @@ async function startService(): Promise<void> {
     runtimeDir = resolution.dir;
     const rtVer = runtimeVersionOf(runtimeDir);
     if (rtVer) log(`Harness 运行时版本：dsh ${rtVer}`);
+    lap('runtime');
   } catch (err) {
     broadcast({
       state: 'failed',
@@ -276,6 +295,7 @@ async function startService(): Promise<void> {
 
   // 自检 + 自动修复（NSIS 解压丢文件时的补救）
   await selfHealRuntime(runtimeDir);
+  lap('heal');
 
   // Windows 弹窗修复：确保 dsh-win32-process 的普通令牌路径带 CREATE_NO_WINDOW
   // （运行时热更新/自愈可能覆盖补丁，这里幂等重打；详见 win-console.ts）
@@ -316,6 +336,7 @@ async function startService(): Promise<void> {
   // 桌面适配插件：必须放在 dsh 能解析到的 profile 共享 node_modules 里，
   // 且必须在 dsh 起来之前完成（加载器是启动时一次性解析插件包名的）。
   installPlugins({ appVersion: app.getVersion() });
+  lap('plugins');
 
   // 陈旧链接自检：profile 共享 node_modules 里的包链接是「当时那份运行时」链进去的，
   // 且没有任何版本校验。机器上先后跑过两份运行时（开发态 + 安装版、或换过安装路径）时，
@@ -323,6 +344,7 @@ async function startService(): Promise<void> {
   // 同名插件被实例化两次（实测：resume 会话报 tool "read" is already registered）。
   // 这里把目标不在**当前活动运行时**下的链接一律替换（无同名包则删除）；详见 profile-links.ts。
   ensureProfileModuleLinks(profileModulesDir(), runtimeDir);
+  lap('links');
 
   // 自愈：dsh 若上次是被强杀（taskkill /F），会留下 profiles/*.lock，
   // 导致本次启动卡在「timed out waiting for the writer lock」。启动前先清理失效锁。
@@ -404,6 +426,9 @@ async function startService(): Promise<void> {
   if (sched.changed) log(`可选 bundle 已按 ${channel} 通道启用（定时任务）`);
   else if (sched.skipped) log(`可选 bundle 未启用（${channel}）：${sched.skipped}`);
 
+  // 到这里启动前的准备全部结束；再往下就只有 dsh 自己起的时间了。
+  lap('prep');
+
   const status = await service.start({
     install,
     preferredPort: PREFERRED_PORT,
@@ -417,6 +442,11 @@ async function startService(): Promise<void> {
     // 因此超时上限放宽到 10 分钟；加载页会持续显示已等待时间。
     readyTimeoutMs: 600000,
   });
+  lap('dsh');
+
+  // 无论成功还是失败都把分段时间打出来：失败时这段数据同样有用
+  // （例如 dsh 在 3 秒内就退出，说明不是慢，而是启动即错）。
+  reportBootTimings();
 
   if (status.state === 'ready' && status.url) {
     windowManager?.loadDshUi(status.url);
