@@ -45,6 +45,45 @@ export function dshHomeDir(): string {
 }
 
 /**
+ * 当前进程实际加载的壳目录（只有跑在热更新壳里时才有值）。
+ *
+ * 判定方式：本模块自身位置（__dirname = <壳目录>/main）是否落在 hotRoot() 下且
+ * 是第一层的 `shell-<version>-<epoch>` 目录。内置壳（app.asar / 仓库 out）返回 null。
+ * 不依赖 hot-shell.ts，避免模块循环引用。
+ */
+function currentHotShellDir(): string | null {
+  const dir = path.dirname(__dirname); // <壳目录>/main → <壳目录>
+  try {
+    const rel = path.relative(hotRoot(), dir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    if (rel.includes(path.sep)) return null;
+    if (!/^shell-(.+)-(\d+)$/.test(path.basename(dir))) return null;
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 热更新壳自带的资源（`<壳目录>/resources/<rel>`）。
+ *
+ * 热更包除了 out/ 壳代码，还可以携带本项目运行时要用的资源（内置插件、
+ * 内置工具、运行时解压器、更新配置、图标等，见 scripts/pack-hot.mjs）。
+ * 返回热壳里存在的那份绝对路径；未运行热壳或热壳没带这项时返回 null，
+ * 调用方回退到安装目录里的原版资源（保持原行为）。
+ */
+export function hotResource(rel: string): string | null {
+  const dir = currentHotShellDir();
+  if (!dir) return null;
+  try {
+    const p = path.join(dir, 'resources', ...rel.split('/'));
+    return fs.existsSync(p) ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 桌面适配补丁（通过 `--patch` 叠加到 web profile）。
  *
  * 优先用**热壳自带的那份**：热更新只换 out/，安装目录里的 desktop-patch.yml
@@ -52,20 +91,17 @@ export function dshHomeDir(): string {
  * （insert），不读热壳那份就永远到不了已装用户 —— 表现为「外壳升上去了，但
  * 设置页少一节、新插件不生效」。
  *
- * 判定方式：本模块自身位置（__dirname = <壳目录>/main）是否落在 hotRoot() 下。
- * 这样不依赖 hot-shell.ts，避免模块循环引用。
+ * 兼容两种摆放：旧热壳放在壳目录根部，新布局统一放在 `resources/` 下。
  */
 export function desktopPatchFile(): string {
-  const hotDir = path.dirname(__dirname); // <壳目录>/main → <壳目录>
-  try {
-    const rel = path.relative(hotRoot(), hotDir);
-    const insideHot = !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-    if (insideHot) {
-      const hotPatch = path.join(hotDir, 'desktop-patch.yml');
+  const hotDir = currentHotShellDir();
+  if (hotDir) {
+    for (const hotPatch of [
+      path.join(hotDir, 'desktop-patch.yml'),
+      path.join(hotDir, 'resources', 'desktop-patch.yml'),
+    ]) {
       if (fs.existsSync(hotPatch)) return hotPatch;
     }
-  } catch {
-    /* 路径异常时退回内置补丁 */
   }
   return app.isPackaged
     ? path.join(process.resourcesPath, 'desktop-patch.yml')
@@ -118,10 +154,15 @@ export function runtimeTarFile(): string {
  * 保证「安装」「修复」两条路径的行为完全一致。
  */
 export function extractRuntimeScript(): string {
+  // 热壳若带了新版解压器，优先用热壳那份（安装期还是用安装目录里的）
+  const hot = hotResource('extract-runtime.cjs');
+  if (hot) return hot;
   return app.isPackaged
     ? path.join(process.resourcesPath, 'extract-runtime.cjs')
     : path.join(app.getAppPath(), 'resources', 'extract-runtime.cjs');
 }
+
+/** 打包后随应用落地的运行时目录（正常安装流程使用） */
 
 /** 打包后随应用落地的运行时目录（正常安装流程使用） */
 export function packagedRuntimeDir(): string {
@@ -158,6 +199,9 @@ export function rendererDir(): string {
  * 打包态取 resources\update-config.json；开发态取项目 resources 目录。
  */
 export function updateConfigFile(): string {
+  // 热更新可一并下发更新源配置（例如换 feed 域名）；没有则用安装目录里的
+  const hot = hotResource('update-config.json');
+  if (hot) return hot;
   return app.isPackaged
     ? path.join(process.resourcesPath, 'update-config.json')
     : path.join(app.getAppPath(), 'resources', 'update-config.json');

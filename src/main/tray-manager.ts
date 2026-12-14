@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { DshStatus } from './dsh-service';
 import { UpdateState } from './updater';
+import { hotResource } from './paths';
 import { log } from './logger';
 
 export interface TrayHandlers {
@@ -223,6 +224,9 @@ async function confirmQuit(onQuit: () => void): Promise<void> {
 
 function loadTrayIcon(): Electron.NativeImage {
   const candidates = [
+    // 热更新壳自带的图标优先（热更也能换托盘图标）
+    hotResource('tray.png') ?? '',
+    hotResource('icon.ico') ?? '',
     app.isPackaged ? path.join(process.resourcesPath, 'tray.png') : '',
     app.isPackaged ? path.join(process.resourcesPath, 'icon.ico') : '',
     path.join(app.getAppPath(), 'build', 'tray.png'),

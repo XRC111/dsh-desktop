@@ -14,8 +14,15 @@
 //   }
 //
 // 说明：
-//   - 热更新包只含外壳代码（main + preload + renderer，约 200KB），
+//   - 热更新包主体是外壳代码（main + preload + renderer，约 200KB），
 //     不含 dsh 运行时（269MB）与 Electron，所以客户端只需重启即可生效。
+//   - 除壳代码外还可以携带 resources/ 下的资源（内置插件、内置工具、解压器、
+//     更新配置、图标等），客户端运行时会优先读热壳里的那份（见 src/main/paths.ts
+//     的 hotResource()）。默认只带体积很小的 extract-runtime.cjs 与 update-config.json；
+//     大件按需开启：
+//       --with-plugins                带上内置插件 resources/dsh-plugins（8.7MB）
+//       --with-tools                  带上内置 Git/Python resources/tools（65MB）
+//       --resources <a,b,c>           带上任意 resources/ 下的文件或目录（可重复）
 //   - baseVersion 必须等于客户端**已安装的版本**（app.asar 里的版本）；
 //     baseVersion 不匹配时客户端会自动忽略热更新、改走完整安装包。
 import fs from 'node:fs';
@@ -31,6 +38,15 @@ function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`);
   const v = i >= 0 ? process.argv[i + 1] : undefined;
   return v && !v.startsWith('--') ? v : fallback;
+}
+
+function argAll(name) {
+  const out = [];
+  for (let i = 2; i < process.argv.length; i++) {
+    const v = process.argv[i + 1];
+    if (process.argv[i] === `--${name}` && v && !v.startsWith('--')) out.push(v);
+  }
+  return out;
 }
 
 const version = arg('version', pkg.version);
@@ -110,6 +126,39 @@ if (fs.existsSync(patchSrc)) {
   console.warn('[pack-hot] 警告：找不到 resources/desktop-patch.yml，热壳将沿用安装目录里的旧补丁');
 }
 
+// ── 1b) 可选资源载荷（让热更新也能改动运行时要用的资源）──────────────────────
+// 客户端运行时会按 hotResource() 优先读 <热壳>/resources/<相对路径>；
+// 没带的项自动回退安装目录里的原版，所以按需挑要带的东西即可。
+const DEFAULT_RESOURCES = ['extract-runtime.cjs', 'update-config.json'];
+const resourceArgs = [];
+for (const v of [...argAll('resource'), ...argAll('resources')]) {
+  for (const part of String(v).split(',')) {
+    const s = part.trim();
+    if (s) resourceArgs.push(s);
+  }
+}
+if (process.argv.includes('--with-plugins')) resourceArgs.push('dsh-plugins');
+if (process.argv.includes('--with-tools')) resourceArgs.push('tools');
+// desktop-patch.yml 已按老布局放在壳根（客户端两种位置都认），这里不重复带
+const resources = [...new Set([...DEFAULT_RESOURCES, ...resourceArgs])].filter(
+  (r) => r !== 'desktop-patch.yml',
+);
+for (const rel of resources) {
+  if (path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) {
+    console.error(`[pack-hot] 非法资源路径：${rel}`);
+    process.exit(1);
+  }
+  const from = path.join(root, 'resources', rel);
+  if (!fs.existsSync(from)) {
+    console.error(`[pack-hot] 找不到资源：resources/${rel}`);
+    process.exit(1);
+  }
+  const to = path.join(staging, 'resources', rel);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.cpSync(from, to, { recursive: true });
+  console.log(`[pack-hot] 携带资源：resources/${rel}`);
+}
+
 // 热更新包自己的元信息：客户端据此判断版本与兼容性
 fs.writeFileSync(
   path.join(staging, 'hot-manifest.json'),
@@ -118,6 +167,7 @@ fs.writeFileSync(
       version,
       baseVersion,
       builtAt: new Date().toISOString(),
+      resources,
     },
     null,
     2,
@@ -174,6 +224,7 @@ fs.rmSync(staging, { recursive: true, force: true });
 
 console.log(`\n[pack-hot] 完成：build/${path.basename(outFile)}（${kb} KB，${files.length} 个文件）`);
 console.log(`[pack-hot] version=${version}  baseVersion=${baseVersion}`);
+console.log(`[pack-hot] 携带资源：${resources.join('、') || '（无）'}`);
 console.log('\n填到云端 JSON 里：');
 console.log(
   JSON.stringify(

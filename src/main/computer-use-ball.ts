@@ -19,7 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { BrowserWindow, nativeImage, app, ipcMain } from 'electron';
 import { log } from './logger';
-import { dshHomeDir } from './paths';
+import { dshHomeDir, hotResource } from './paths';
 
 const BALL_SIZE = 56;
 
@@ -217,6 +217,10 @@ export class ComputerUseBall {
 /** 优先用安装目录/仓库里的图标；拿不到就返回一个纯色占位（不报错）。 */
 function loadBallIcon(): Electron.NativeImage | null {
   const candidates: string[] = [];
+  const hotIcon = hotResource('icon.ico');
+  const hotTray = hotResource('tray.png');
+  if (hotIcon) candidates.push(hotIcon);
+  if (hotTray) candidates.push(hotTray);
   if (app.isPackaged) {
     candidates.push(path.join(process.resourcesPath, 'icon.ico'));
     candidates.push(path.join(process.resourcesPath, 'tray.png'));

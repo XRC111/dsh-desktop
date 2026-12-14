@@ -52,7 +52,7 @@
 | --- | --- |
 | **零依赖安装** | 内嵌完整 dsh 运行时（Node 走 Electron 内置）、Git、Python，双击 `Setup.exe` 即用 |
 | **原生 Web UI** | 直接加载 dsh 自带的 Web 界面，不是套壳网页，功能与官方版本一致 |
-| **热更新** | 外壳逻辑改动只需下载约 350 KB 热更包，重启即生效 |
+| **热更新** | 外壳逻辑改动只需下载约 350 KB 热更包，重启即生效；也可按需携带内置插件、工具、配置等资源 |
 | **多通道发版** | stable / beta / dev / nightly 四条更新通道，应用内一键切换 |
 | **Windows 7 支持** | 独立 7.x 版本线，社区 fork Electron + 宿主指纹补丁 |
 
@@ -207,12 +207,22 @@ dsh-desktop/
 
 | 载荷 | 体积 | 生效方式 | 用途 |
 | --- | --- | --- | --- |
-| 热更新壳 | ~350 KB | 重启即生效 | 外壳逻辑/界面/补丁 |
+| 热更新壳 | ~350 KB 起 | 重启即生效 | 外壳逻辑/界面/补丁，以及按需携带的资源 |
 | 运行时差分 | 3–15 MB | 启动前套用 | dsh 本体跟进 |
 | 插件包 | 1–2 MB | 重启后落位 | 新增/升级插件 |
 | 完整安装包 | ~160–240 MB | 覆盖安装 | Electron 升级/跨大版本 |
 
 热更包分**前向壳**与**降级壳**两种变体：前者让旧版用户升级，后者让 beta/dev 用户切回 stable。运行时差分以**精确基线**匹配，支持升级链与降级链。
+
+热更包除了 `out/` 壳代码，还可以携带 `resources/` 下的本项目资源，客户端运行时会优先读取热壳里的那份（热壳没带的项自动回退安装目录里的原版）。可被热更覆盖的资源包括：`desktop-patch.yml`、`dsh-plugins/`（内置插件）、`tools/`（内置 Git/Python）、`extract-runtime.cjs`、`update-config.json`、`tray.png` / `icon.ico`；dsh 运行时本身仍走运行时差分通道。
+
+`npm run pack:hot` 默认附带 `extract-runtime.cjs` 与 `update-config.json`（体积很小），大件按需开启：
+
+```powershell
+npm run pack:hot -- --version 10.1.21 --with-plugins   # 带上 resources/dsh-plugins（约 8.7 MB）
+npm run pack:hot -- --version 10.1.21 --with-tools     # 带上 resources/tools（约 65 MB）
+npm run pack:hot -- --version 10.1.21 --resources dsh-plugins/shell,update-config.json
+```
 
 ### 更新源配置
 
@@ -298,7 +308,7 @@ node scripts\verify-feeds.mjs
 | 安装目录 | `%LOCALAPPDATA%\Programs\DSH Desktop` |
 | 用户数据 | `%APPDATA%\DSH-Desktop`（连字符） |
 | dsh 数据 | `%APPDATA%\DSH-Desktop\dsh-home` |
-| 热更新壳 | `%APPDATA%\DSH-Desktop\hot\shell-<版本>-<时间戳>\` |
+| 热更新壳 | `%APPDATA%\DSH-Desktop\hot\shell-<版本>-<时间戳>\`（壳代码在 `main/`、`preload/`、`renderer/`，资源在 `resources/`） |
 
 ### 常见问题
 

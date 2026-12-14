@@ -17,15 +17,27 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { app } from 'electron';
 import { log } from './logger';
+import { hotResource } from './paths';
 
 /** 内置工具根目录（打包态在 resources/ 下；开发态在仓库 resources/ 下） */
 function toolsRoot(): string {
   // 打包态：app.asar 之外，进程资源目录
   const packaged = path.join(process.resourcesPath ?? '', 'tools');
-  if (fs.existsSync(path.join(packaged, 'git'))) return packaged;
-  // 开发态：仓库根/resources/tools（__dirname 形如 <root>/out/main）
-  return path.join(__dirname, '..', '..', 'resources', 'tools');
+  if (fs.existsSync(path.join(packaged, 'git')) || fs.existsSync(path.join(packaged, 'python'))) {
+    return packaged;
+  }
+  // 开发态：仓库根/resources/tools。
+  // 不能用 __dirname 往上一级推——跑在热更新壳里时 __dirname 在用户数据目录下，
+  // 推出来的路径是错的；app.getAppPath() 始终指向 app.asar / 仓库根。
+  try {
+    const dev = path.join(app.getAppPath(), 'resources', 'tools');
+    if (fs.existsSync(path.join(dev, 'git')) || fs.existsSync(path.join(dev, 'python'))) return dev;
+  } catch {
+    /* app 尚不可用时保持原兜底 */
+  }
+  return packaged;
 }
 
 export interface BuiltinTools {
@@ -43,21 +55,31 @@ export interface BuiltinTools {
  * 返回值只包含**确实存在**的项 —— 调用方据此拼 PATH，不会引入死路径。
  */
 export function detectBuiltinTools(): BuiltinTools {
-  const root = toolsRoot();
+  // 热更新壳可以携带新版内置工具（<热壳>/resources/tools）；按工具逐个回退，
+  // 热壳只带了某一个工具时，另一个仍用安装目录里的那份。
+  const hot = hotResource('tools');
+  const roots = hot ? [hot, toolsRoot()] : [toolsRoot()];
+  const pick = (...segs: string[]): string | null => {
+    for (const root of roots) {
+      const p = path.join(root, ...segs);
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  };
   const out: BuiltinTools = { pathDirs: [] };
 
-  const gitExe = path.join(root, 'git', 'bin', 'git.exe');
-  if (fs.existsSync(gitExe)) {
+  const gitExe = pick('git', 'bin', 'git.exe');
+  if (gitExe) {
     out.gitExe = gitExe;
     out.pathDirs.push(path.dirname(gitExe));
   }
 
   // python：可执行文件与 Scripts/（pip 装的命令行工具落在这）
-  const pythonExe = path.join(root, 'python', 'python.exe');
-  if (fs.existsSync(pythonExe)) {
+  const pythonExe = pick('python', 'python.exe');
+  if (pythonExe) {
     out.pythonExe = pythonExe;
     out.pathDirs.push(path.dirname(pythonExe));
-    const scripts = path.join(root, 'python', 'Scripts');
+    const scripts = path.join(path.dirname(pythonExe), 'Scripts');
     if (fs.existsSync(scripts)) out.pathDirs.push(scripts);
   }
 

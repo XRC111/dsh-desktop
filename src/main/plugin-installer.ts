@@ -29,7 +29,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { app } from 'electron';
-import { dshPluginsSourceDir, profileModulesDir, userPluginsDir } from './paths';
+import { dshPluginsSourceDir, hotResource, profileModulesDir, userPluginsDir } from './paths';
+import { activeHotShell } from './hot-shell';
 import { log } from './logger';
 
 /** 我们自研插件的默认 scope（package.json 缺 name 时兜底用）。 */
@@ -216,18 +217,53 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
 
   // 插件来源（后面的优先）：
   //   1) 安装目录里随包分发的（resources/dsh-plugins）
+  //   1b) 热更新壳自带的（<热壳>/resources/dsh-plugins）——热更也能换内置插件，
+  //       同名时覆盖安装目录那份；只带了部分插件也没关系，其余仍走安装目录
   //   2) 用户数据目录里的（热更新/手动安装的，见 scripts/install-plugin.ps1）
   //
   // 同名插件**默认**以用户数据目录的为准 —— 这样不用重打安装包也能换插件版本。
   // 但这条规则会被「残留的旧副本」滥用，所以下面要过一遍判据（见 plan 的构造）。
-  type Item = { srcDir: string; pkg: PkgInfo; dest: string; lastSegment: string; tag: '内置' | '热更新' };
-  const sources: Array<{ dir: string; tag: '内置' | '热更新' }> = [
-    { dir: dshPluginsSourceDir(), tag: '内置' },
-    { dir: userPluginsDir(), tag: '热更新' },
+  type Item = {
+    srcDir: string;
+    pkg: PkgInfo;
+    dest: string;
+    lastSegment: string;
+    tag: '内置' | '热更新';
+    /** 来源是否为热更新壳自带的资源（仅用于日志） */
+    fromHotShell?: boolean;
+  };
+  const builtinFingerprint =
+    app.isPackaged && opts.appVersion ? `builtin:${opts.appVersion}` : '';
+  const hotPluginsDir = hotResource('dsh-plugins');
+  const hotShell = hotPluginsDir ? activeHotShell() : null;
+  // 热壳每次落位都是全新目录（shell-<version>-<epoch>），拿版本+目录名当指纹：
+  // 新热壳 → 指纹变 → 自动重落位；同一份热壳重启 → 指纹不变 → 跳过复制（保持启动速度）。
+  const hotShellFingerprint = hotShell
+    ? `hot:${hotShell.version}@${path.basename(hotShell.dir)}`
+    : 'hot:shell';
+  const sources: Array<{
+    dir: string;
+    tag: '内置' | '热更新';
+    fingerprint: string;
+    fromHotShell?: boolean;
+  }> = [
+    { dir: dshPluginsSourceDir(), tag: '内置', fingerprint: builtinFingerprint },
+    ...(hotPluginsDir
+      ? [
+          {
+            dir: hotPluginsDir,
+            tag: '内置' as const,
+            fingerprint: hotShellFingerprint,
+            fromHotShell: true,
+          },
+        ]
+      : []),
+    { dir: userPluginsDir(), tag: '热更新', fingerprint: '' },
   ];
   const slots = new Map<string, { builtin?: Item; hot?: Item }>();
 
-  for (const { dir: source, tag } of sources) {
+  for (const src of sources) {
+    const { dir: source, tag, fromHotShell } = src;
     if (!fs.existsSync(source)) continue; // 开发态/未安装插件的机器可能没有
     let names: string[];
     try {
@@ -244,11 +280,12 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
       // 打包态的「内置」源来自安装包的 resources/dsh-plugins，安装后就不再变：
       // 用应用版本作指纹即可，省掉每个插件递归 stat 一遍（dshmarket 一个就 400+ 文件）。
       // 安装包一升级版本号就变，指纹随之变化，落位与内容哈希缓存都会重算。
+      // 热壳源用「热壳版本@壳目录名」作指纹，同一份热壳启动时跳过复制。
       // 开发态（未打包）仍然走真实的目录指纹。
       const pkg = readPkgInfo(
         srcDir,
         name,
-        tag === '内置' && app.isPackaged && opts.appVersion ? `builtin:${opts.appVersion}` : '',
+        tag === '内置' ? src.fingerprint : '',
       );
       if (!pkg) {
         log(`跳过非插件目录：${name}（无 package.json）`);
@@ -260,6 +297,7 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
         dest: path.join(modulesRoot, ...pkg.name.split('/')),
         lastSegment: pkg.name.split('/').pop() ?? name,
         tag,
+        fromHotShell,
       };
       const slot = slots.get(pkg.name) ?? {};
       if (tag === '内置') slot.builtin = item;
@@ -417,6 +455,8 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
     log(`桌面适配插件已就位：${result.installed.join('、')}`);
     const hot = plan.filter((p) => p.tag === '热更新').map((p) => p.pkg.name);
     if (hot.length > 0) log(`  其中由用户数据目录提供（热更新/手动安装）：${hot.join('、')}`);
+    const shell = plan.filter((p) => p.fromHotShell).map((p) => p.pkg.name);
+    if (shell.length > 0) log(`  其中由热更新壳自带资源提供：${shell.join('、')}`);
   }
   for (const problem of result.problems) log(problem);
   lastResult = result;

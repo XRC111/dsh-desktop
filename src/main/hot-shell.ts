@@ -44,6 +44,8 @@ export interface HotManifest {
   sha256?: string;
   size?: number;
   source?: string;
+  /** 热更包携带的 resources/ 资源清单（可选，见 scripts/pack-hot.mjs） */
+  resources?: string[];
 }
 
 const MANIFEST = 'hot-manifest.json';

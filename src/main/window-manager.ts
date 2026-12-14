@@ -10,7 +10,7 @@ import {
 } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import { rendererDir } from './paths';
+import { hotResource, rendererDir } from './paths';
 import { log } from './logger';
 import type { ShellFeatures } from './shell-features';
 
@@ -546,8 +546,12 @@ export function redactToken(url: string): string {
 }
 
 function pickWindowIcon(): string | undefined {
-  const candidates = app.isPackaged
-    ? [path.join(process.resourcesPath, 'icon.ico')]
-    : [path.join(app.getAppPath(), 'build', 'icon.ico')];
+  const hot = hotResource('icon.ico');
+  const candidates = [
+    ...(hot ? [hot] : []),
+    ...(app.isPackaged
+      ? [path.join(process.resourcesPath, 'icon.ico')]
+      : [path.join(app.getAppPath(), 'build', 'icon.ico')]),
+  ];
   return candidates.find((p) => fs.existsSync(p));
 }
