@@ -29,7 +29,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { app } from 'electron';
-import { dshPluginsSourceDir, hotResource, profileModulesDir, userPluginsDir } from './paths';
+import { dshPluginsSourceDir, hotResource, hotResourcesStamp, profileModulesDir, userPluginsDir } from './paths';
 import { activeHotShell } from './hot-shell';
 import { log } from './logger';
 
@@ -232,8 +232,11 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
     /** 来源是否为热更新壳自带的资源（仅用于日志） */
     fromHotShell?: boolean;
   };
-  const builtinFingerprint =
+  const builtinBase =
     app.isPackaged && opts.appVersion ? `builtin:${opts.appVersion}` : '';
+  // 热更新就地替换过 resources/（插件内容变了但应用版本没变）→ 拼上同步戳让指纹失效
+  const stamp = builtinBase ? hotResourcesStamp() : '';
+  const builtinFingerprint = stamp ? `${builtinBase}+hot:${stamp}` : builtinBase;
   const hotPluginsDir = hotResource('dsh-plugins');
   const hotShell = hotPluginsDir ? activeHotShell() : null;
   // 热壳每次落位都是全新目录（shell-<version>-<epoch>），拿版本+目录名当指纹：

@@ -214,9 +214,11 @@ dsh-desktop/
 
 热更包分**前向壳**与**降级壳**两种变体：前者让旧版用户升级，后者让 beta/dev 用户切回 stable。运行时差分以**精确基线**匹配，支持升级链与降级链。
 
-热更包除了 `out/` 壳代码，还可以携带 `resources/` 下的本项目资源，客户端运行时会优先读取热壳里的那份（热壳没带的项自动回退安装目录里的原版）。可被热更覆盖的资源包括：`desktop-patch.yml`、`dsh-plugins/`（内置插件）、`tools/`（内置 Git/Python）、`extract-runtime.cjs`、`update-config.json`、`tray.png` / `icon.ico`；dsh 运行时本身仍走运行时差分通道。
+热更包除了 `out/` 壳代码，还可以携带 `resources/` 下的本项目资源。客户端更新时会把这些文件**就地落位**到安装目录的 `resources/`：覆盖改动的文件、删除新版本已移除的旧文件（不在热壳目录里留副本；只有安装目录不可写时才退回热壳内兜底）。可被热更覆盖的资源包括：`desktop-patch.yml`、`dsh-plugins/`（内置插件）、`tools/`（内置 Git/Python）、`extract-runtime.cjs`、`update-config.json`、`tray.png` / `icon.ico`；dsh 运行时本身仍走运行时差分通道。
 
-`npm run pack:hot` 默认附带 `extract-runtime.cjs` 与 `update-config.json`（体积很小），大件按需开启：
+热更新也不会多占磁盘：旧热壳在更新落位或下次启动时删除（只保留正在运行的那一份），损坏/已回退的壳目录以及用过的更新压缩包（`hot-*.tar`、运行时补丁包、插件包）都会在落位后清掉。
+
+`npm run pack:hot` 默认附带 `extract-runtime.cjs`（体积很小），大件按需开启：
 
 ```powershell
 npm run pack:hot -- --version 10.1.21 --with-plugins   # 带上 resources/dsh-plugins（约 8.7 MB）

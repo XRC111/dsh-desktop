@@ -1099,13 +1099,15 @@ export class Updater {
     ensureHotManifest(staging, { ...hot, version }, app.getVersion());
 
     const info = installHotShell(staging);
+    // 包已解压落位，且资源载荷已就地同步（壳目录不留副本）→ 删掉下载的 tar
+    // 与历史版本的热更包，避免在用户数据目录里一直堆旧包占空间。
+    pruneOldDownloads('hot-');
     this.setState({
       phase: 'downloaded',
       percent: 100,
       viaHot: true,
       hotReady: true,
       hotVersion: info.version,
-      setupPath: target,
       message: `热更新 ${info.version} 已就绪，重启即生效`,
     });
     log(`热更新壳 ${info.version} 已就位（重启生效）→ ${info.dir}`);
@@ -1151,6 +1153,16 @@ export class Updater {
       url: rt.url,
       at: Date.now(),
     });
+    // 解压完成 → 删掉下载的补丁包与更老版本的残留目录，只留当前这份待套用补丁
+    pruneOldDownloads('dsh-runtime-patch-');
+    try {
+      for (const name of fs.readdirSync(updatesDir())) {
+        if (!name.startsWith('runtime-patch-') || name === path.basename(dir)) continue;
+        fs.rmSync(path.join(updatesDir(), name), { recursive: true, force: true });
+      }
+    } catch {
+      /* 清理失败不影响更新 */
+    }
     this.setState({
       phase: 'downloaded',
       percent: 100,
@@ -1254,6 +1266,8 @@ export class Updater {
       log(`插件已落位：${to}`);
     }
     fs.rmSync(target, { recursive: true, force: true });
+    // 插件包已解压落位 → 删掉下载的 tar，不留旧包占空间
+    pruneOldDownloads('plugins-');
 
     // 清理 plugins/ 下的垃圾：没有 package.json 的目录不可能是插件
     //（一般是历史版本解压中断留下的残留，如 staging/）
@@ -2172,6 +2186,29 @@ function ensureHotManifest(
   };
   fs.writeFileSync(file, JSON.stringify(manifest, null, 2), 'utf8');
   log(`热更新包未带 hot-manifest.json，已按云端信息补写（${hot.version}）`);
+}
+
+/**
+ * 删除 updates/ 下某前缀的历史下载包（旧版 hot-*.tar、运行时补丁包、插件包、
+ * 分片残留等），避免每更新一次就多留一份压缩包一直占盘。
+ */
+function pruneOldDownloads(prefix: string, keepName = ''): void {
+  const dir = updatesDir();
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name === keepName || !name.startsWith(prefix)) continue;
+    if (!/\.(tar|tar\.gz)(\.part\d+|\.join)?$/i.test(name)) continue;
+    try {
+      fs.rmSync(path.join(dir, name), { force: true });
+    } catch {
+      /* 删不掉不影响更新 */
+    }
+  }
 }
 
 function readPersisted(): PersistedState {

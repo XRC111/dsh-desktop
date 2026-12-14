@@ -17,9 +17,9 @@
 //   - 热更新包主体是外壳代码（main + preload + renderer，约 200KB），
 //     不含 dsh 运行时（269MB）与 Electron，所以客户端只需重启即可生效。
 //   - 除壳代码外还可以携带 resources/ 下的资源（内置插件、内置工具、解压器、
-//     更新配置、图标等），客户端运行时会优先读热壳里的那份（见 src/main/paths.ts
-//     的 hotResource()）。默认只带体积很小的 extract-runtime.cjs 与 update-config.json；
-//     大件按需开启：
+//     更新配置、图标等），客户端更新时会把这些文件**就地落位**到安装目录的
+//     resources/（覆盖改动、删除新版已移除的旧文件，不在热壳目录留副本）。
+//     默认只带体积很小的 extract-runtime.cjs；大件按需开启：
 //       --with-plugins                带上内置插件 resources/dsh-plugins（8.7MB）
 //       --with-tools                  带上内置 Git/Python resources/tools（65MB）
 //       --resources <a,b,c>           带上任意 resources/ 下的文件或目录（可重复）
@@ -127,9 +127,10 @@ if (fs.existsSync(patchSrc)) {
 }
 
 // ── 1b) 可选资源载荷（让热更新也能改动运行时要用的资源）──────────────────────
-// 客户端运行时会按 hotResource() 优先读 <热壳>/resources/<相对路径>；
-// 没带的项自动回退安装目录里的原版，所以按需挑要带的东西即可。
-const DEFAULT_RESOURCES = ['extract-runtime.cjs', 'update-config.json'];
+// 客户端更新时会把 <热壳>/resources/ 下的每项就地同步到安装目录 resources/ 的
+// 同名位置（覆盖旧文件、删除新版已移除的文件），随后删掉载荷副本，不留两份。
+// 默认只带一个很小的应用自带文件，其余按需用上面的开关挑选。
+const DEFAULT_RESOURCES = ['extract-runtime.cjs'];
 const resourceArgs = [];
 for (const v of [...argAll('resource'), ...argAll('resources')]) {
   for (const part of String(v).split(',')) {

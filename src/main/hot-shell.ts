@@ -2,7 +2,7 @@ import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { log } from './logger';
-import { hotRoot } from './paths';
+import { hotRoot, installedResourcesDir } from './paths';
 import { extractTarPure, extractWithSystemTar, hasSystemTar } from './tar-pure';
 
 /**
@@ -320,6 +320,187 @@ export function setLoadedHotShell(info: HotShellInfo | null): void {
 // 落位 / 回滚 / 清理
 // ---------------------------------------------------------------------------
 
+/** 列出一棵树的相对文件/目录集合（用 / 分隔，空目录也记录） */
+function listTree(root: string): { files: Set<string>; dirs: Set<string> } {
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  const walk = (dir: string, rel: string): void => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        dirs.add(r);
+        walk(p, r);
+      } else if (e.isFile()) {
+        files.add(r);
+      }
+    }
+  };
+  walk(root, '');
+  return { files, dirs };
+}
+
+/**
+ * 把一份资源就地同步到目标位置：覆盖改动、新增缺失、删除新版已移除的旧文件。
+ *
+ * 走「逐文件覆盖 + 删多余」而不是「拷到临时目录再整体改名」——
+ * 后者在磁盘上会同时存在新旧两份（大目录如 plugins/tools 直接翻倍），
+ * 用户机器没必要为此多占一份空间。
+ */
+function applyResourceUnit(src: string, dest: string): void {
+  const st = fs.statSync(src);
+  if (!st.isDirectory()) {
+    if (fs.existsSync(dest)) {
+      const dst = fs.statSync(dest);
+      if (dst.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+    return;
+  }
+
+  if (fs.existsSync(dest) && !fs.statSync(dest).isDirectory()) {
+    fs.rmSync(dest, { force: true });
+  }
+  fs.mkdirSync(dest, { recursive: true });
+  const srcTree = listTree(src);
+
+  // 1) 目录（若旧目标是同路径文件则删掉）
+  for (const d of srcTree.dirs) {
+    const p = path.join(dest, ...d.split('/'));
+    if (fs.existsSync(p) && !fs.statSync(p).isDirectory()) fs.rmSync(p, { force: true });
+    fs.mkdirSync(p, { recursive: true });
+  }
+  // 2) 覆盖/新增文件（若旧目标是同路径目录则删掉）
+  for (const f of srcTree.files) {
+    const parts = f.split('/');
+    const to = path.join(dest, ...parts);
+    if (fs.existsSync(to) && fs.statSync(to).isDirectory()) {
+      fs.rmSync(to, { recursive: true, force: true });
+    }
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(path.join(src, ...parts), to);
+  }
+  // 3) 删除目标里源已不存在的文件与目录（自底向上）
+  const destTree = listTree(dest);
+  for (const f of [...destTree.files].sort((a, b) => b.length - a.length)) {
+    if (!srcTree.files.has(f)) fs.rmSync(path.join(dest, ...f.split('/')), { force: true });
+  }
+  for (const d of [...destTree.dirs].sort((a, b) => b.length - a.length)) {
+    if (!srcTree.dirs.has(d)) {
+      fs.rmSync(path.join(dest, ...d.split('/')), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * 把热更包携带的资源载荷直接落位到安装目录的 resources/。
+ *
+ * 语义是「替换旧文件」：覆盖改动的文件、删掉新版本已经移除的文件，
+ * 落位完成后把壳目录里的载荷副本删掉（壳目录只留壳代码，不重复占盘）。
+ * 只有安装目录不可写（例如装在 Program Files 且无权限）时才把载荷留在壳目录，
+ * 由 paths.hotResource() 兜底读取。
+ */
+function applyStagedResources(stagingDir: string, manifest: HotManifest): void {
+  const srcRoot = path.join(stagingDir, 'resources');
+  const legacyPatch = path.join(stagingDir, 'desktop-patch.yml');
+  const hasResources = fs.existsSync(srcRoot);
+  if (!hasResources && !fs.existsSync(legacyPatch)) return;
+  if (!app.isPackaged) {
+    // 开发态不碰仓库里的 resources/，保留壳目录副本由 hotResource() 提供
+    log('开发态：热更资源保留在热壳目录内');
+    return;
+  }
+
+  const destRoot = installedResourcesDir();
+  let allOk = true;
+  const applied: string[] = [];
+
+  if (hasResources) {
+    // manifest.resources 记录的是打包时选的资源单元（目录/文件路径）；
+    // 缺这个字段的老包（或手打包）就按 resources/ 顶层项处理。
+    const listed = Array.isArray(manifest.resources) ? manifest.resources : [];
+    const units = listed.length > 0 ? listed : fs.readdirSync(srcRoot);
+    for (const raw of units) {
+      const unit = String(raw).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!unit || path.isAbsolute(unit) || unit.split('/').includes('..')) continue;
+      const from = path.join(srcRoot, ...unit.split('/'));
+      if (!fs.existsSync(from)) continue;
+      const to = path.join(destRoot, ...unit.split('/'));
+      try {
+        applyResourceUnit(from, to);
+        applied.push(unit);
+        log(`热更资源已就地落位：resources/${unit}`);
+      } catch (err) {
+        allOk = false;
+        log(`热更资源落位失败（resources/${unit}）：${String(err)}`);
+      }
+    }
+  }
+
+  // 桌面适配补丁（老布局放在壳根）同样就地落位，成功后删掉壳根那份
+  if (fs.existsSync(legacyPatch)) {
+    try {
+      applyResourceUnit(legacyPatch, path.join(destRoot, 'desktop-patch.yml'));
+      applied.push('desktop-patch.yml');
+      fs.rmSync(legacyPatch, { force: true });
+    } catch (err) {
+      log(`桌面适配补丁落位失败（保留热壳内副本兜底）：${String(err)}`);
+    }
+  }
+
+  // 写同步戳：应用版本没变但内置资源内容变了，plugin-installer 靠它失效旧指纹
+  if (applied.length > 0) {
+    try {
+      fs.mkdirSync(destRoot, { recursive: true });
+      fs.writeFileSync(
+        path.join(destRoot, '.hot-resources.json'),
+        JSON.stringify({ at: Date.now(), applied }, null, 2),
+        'utf8',
+      );
+    } catch {
+      /* 戳写失败最多导致插件下次多复制一遍，不影响功能 */
+    }
+  }
+
+  // 全部落位成功 → 删掉壳目录里的资源副本，不留两份
+  if (hasResources && allOk) {
+    try {
+      fs.rmSync(srcRoot, { recursive: true, force: true });
+    } catch {
+      /* 删不掉也不影响功能 */
+    }
+  }
+}
+
+/** 删除 hot/ 下除 keep 列表之外的热壳、临时、坏壳与已回退目录 */
+function pruneShellDir(root: string, keep: string[]): void {
+  const keepSet = new Set(keep.map((d) => path.resolve(d)));
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const dir = path.join(root, e.name);
+    if (keepSet.has(path.resolve(dir))) continue;
+    const junk =
+      e.name.startsWith('.staging-') ||
+      e.name.endsWith('.broken') ||
+      e.name.endsWith('.rolled-back') ||
+      isShellDir(e.name);
+    if (!junk) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      log(`清理旧热壳残留：${e.name}`);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /**
  * 把已解压的目录装成生效壳。
  *
@@ -327,7 +508,8 @@ export function setLoadedHotShell(info: HotShellInfo | null): void {
  *
  * 关键：**每次落位都用全新的目录名**，绝不重命名/覆盖现有目录 ——
  * 因为正在运行的那个进程的 __dirname 就指向它，一改名运行的代码就被抽走。
- * 旧目录交给下次启动的 cleanupOldShells 清理（且不会删正在跑的那份）。
+ * 新壳就位后立刻删掉其它旧壳（只保留正在运行的那份和新壳，重启后只剩一份）；
+ * 包内 resources/ 载荷直接就地同步到安装目录，不在壳目录里留副本。
  */
 export function installHotShell(stagingDir: string): HotShellInfo {
   const manifest = readManifest(stagingDir);
@@ -344,6 +526,9 @@ export function installHotShell(stagingDir: string): HotShellInfo {
     );
   }
 
+  // 先把资源载荷就地落位（删/改/替换安装目录里的旧文件）；失败项会留在 staging 里
+  applyStagedResources(stagingDir, manifest);
+
   const root = hotRoot();
   fs.mkdirSync(root, { recursive: true });
   const target = path.join(root, `shell-${manifest.version}-${Date.now()}`);
@@ -354,6 +539,11 @@ export function installHotShell(stagingDir: string): HotShellInfo {
     // 跨卷时 rename 会失败，退回递归复制
     copyDir(stagingDir, target);
   }
+
+  // 只保留「正在运行的旧壳 + 刚装好的新壳」：旧壳等重启后由 cleanupOldShells 删掉，
+  // 其余历史版本立刻清掉，避免热更几次就在盘上堆好几份壳。
+  const running = selfHotShell()?.dir ?? loaded?.dir ?? null;
+  pruneShellDir(root, running ? [target, running] : [target]);
 
   const info: HotShellInfo = {
     dir: target,
@@ -393,8 +583,8 @@ export function rollbackHotShell(reason: string): void {
   }
 }
 
-/** 清理临时目录与过老的热壳（保留版本最高的 keep 个） */
-export function cleanupOldShells(keep = 2): void {
+/** 清理临时目录、坏壳/回退壳残留与过老的热壳（默认只留正在运行或最新的 1 份） */
+export function cleanupOldShells(keep = 1): void {
   const root = hotRoot();
   if (!fs.existsSync(root)) return;
   let entries: fs.Dirent[];
@@ -404,18 +594,26 @@ export function cleanupOldShells(keep = 2): void {
     return;
   }
 
-  for (const e of entries) {
-    if (e.isDirectory() && e.name.startsWith('.staging-')) {
-      try {
-        fs.rmSync(path.join(root, e.name), { recursive: true, force: true });
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-
   // 正在运行的那份绝对不能删（进程还在从里面读代码）
   const runningDir = selfHotShell()?.dir ?? loaded?.dir ?? null;
+
+  // 临时目录、连续启动失败的坏壳、已回退的壳都不会再被加载，直接删掉释放空间
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const dir = path.join(root, e.name);
+    if (runningDir && path.resolve(dir) === path.resolve(runningDir)) continue;
+    const junk =
+      e.name.startsWith('.staging-') ||
+      e.name.endsWith('.broken') ||
+      e.name.endsWith('.rolled-back');
+    if (!junk) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      log(`清理热壳残留目录：${e.name}`);
+    } catch {
+      /* ignore */
+    }
+  }
 
   const shells = entries
     .filter((e) => e.isDirectory() && isShellDir(e.name))
@@ -433,11 +631,13 @@ export function cleanupOldShells(keep = 2): void {
       return byVersion !== 0 ? byVersion : a.installedAt - b.installedAt;
     });
 
-  for (const old of shells.slice(0, Math.max(0, shells.length - keep))) {
-    if (runningDir && path.resolve(old.dir) === path.resolve(runningDir)) {
-      log(`跳过清理正在运行的热壳 ${old.version}`);
-      continue;
-    }
+  const keepSet = new Set(
+    shells.slice(-Math.max(1, keep)).map((s) => path.resolve(s.dir)),
+  );
+  if (runningDir) keepSet.add(path.resolve(runningDir));
+
+  for (const old of shells) {
+    if (keepSet.has(path.resolve(old.dir))) continue;
     try {
       fs.rmSync(old.dir, { recursive: true, force: true });
       log(`清理旧热壳 ${old.version}`);

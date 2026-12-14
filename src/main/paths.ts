@@ -109,6 +109,33 @@ export function desktopPatchFile(): string {
 }
 
 /**
+ * 热更新就地替换过 resources/ 后留下的同步戳；没有则返回空串。
+ *
+ * 内置插件源原本用「应用版本」当指纹（安装后不再变，省掉每次启动递归 stat）。
+ * 现在热更新能就地替换 resources/dsh-plugins，应用版本不变但内容已变，
+ * 所以把同步戳拼进指纹里，让 plugin-installer 在下次启动时重新落位。
+ */
+export function hotResourcesStamp(): string {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(installedResourcesDir(), '.hot-resources.json'), 'utf8'),
+    ) as { at?: number | string };
+    return raw?.at ? String(raw.at) : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 安装目录下的 resources 根：
+ *   打包态 = process.resourcesPath；开发态 = 仓库 resources/。
+ * 热更新把包内资源就地同步到这里（替换/删除旧文件）。
+ */
+export function installedResourcesDir(): string {
+  return app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources');
+}
+
+/**
  * 桌面适配插件（我们的 cordis 插件包）的源目录。
  *
  * 打包态随 extraResources 落到 `resources/dsh-plugins`；开发态用项目内的

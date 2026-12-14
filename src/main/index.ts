@@ -53,10 +53,10 @@ if (hot) {
   require('./boot.js');
 }
 
-// 清理临时目录与过老的热壳（保留最近 2 个，便于回退）
+// 清理临时目录、坏壳/回退壳残留与旧热壳（只留当前运行的那一份，不占多余磁盘）
 setTimeout(() => {
   try {
-    cleanupOldShells(2);
+    cleanupOldShells(1);
   } catch (err) {
     log(`清理旧热壳失败：${String(err)}`);
   }
