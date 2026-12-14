@@ -28,6 +28,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { app } from 'electron';
 import { dshPluginsSourceDir, profileModulesDir, userPluginsDir } from './paths';
 import { log } from './logger';
 
@@ -172,7 +173,7 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-function readPkgInfo(dir: string, fallbackName: string): PkgInfo | null {
+function readPkgInfo(dir: string, fallbackName: string, fingerprint = ''): PkgInfo | null {
   const pkgFile = path.join(dir, 'package.json');
   if (!fs.existsSync(pkgFile)) {
     // 没有 package.json 就不是插件：跳过，千万别兜底——否则会把
@@ -184,7 +185,7 @@ function readPkgInfo(dir: string, fallbackName: string): PkgInfo | null {
     return {
       name: typeof pkg.name === 'string' && pkg.name ? pkg.name : `${PLUGIN_SCOPE}/${fallbackName}`,
       version: typeof pkg.version === 'string' ? pkg.version : '0',
-      fingerprint: fingerprintOf(dir),
+      fingerprint: fingerprint || fingerprintOf(dir),
     };
   } catch {
     return null;
@@ -240,7 +241,15 @@ export function installPlugins(opts: { appVersion?: string } = {}): PluginInstal
     }
     for (const name of names) {
       const srcDir = path.join(source, name);
-      const pkg = readPkgInfo(srcDir, name);
+      // 打包态的「内置」源来自安装包的 resources/dsh-plugins，安装后就不再变：
+      // 用应用版本作指纹即可，省掉每个插件递归 stat 一遍（dshmarket 一个就 400+ 文件）。
+      // 安装包一升级版本号就变，指纹随之变化，落位与内容哈希缓存都会重算。
+      // 开发态（未打包）仍然走真实的目录指纹。
+      const pkg = readPkgInfo(
+        srcDir,
+        name,
+        tag === '内置' && app.isPackaged && opts.appVersion ? `builtin:${opts.appVersion}` : '',
+      );
       if (!pkg) {
         log(`跳过非插件目录：${name}（无 package.json）`);
         continue;

@@ -15,6 +15,7 @@ delete process.env.ELECTRON_RUN_AS_NODE;
 import { app, ipcMain, shell, clipboard, dialog, session } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import {
   desktopPatchFile,
   devRuntimeDir,
@@ -172,6 +173,21 @@ async function selfHealRuntime(runtimeDir: string): Promise<void> {
   if (patched) {
     log(`运行时已套用热更新补丁（${patched.version}），跳过节完整性自检`);
     return;
+  }
+
+  // 封条：安装脚本那次展开逐文件校验通过后，解压器在运行时目录写下了清单的 sha256
+  // （见 resources/extract-runtime.cjs）。封条与当前清单一致，说明这份运行时就是当初校验过的那份，
+  // 跳过下面 300 个文件的抽样——抽样是为了抓「解压丢文件」，封条本身就是「当初一个都没丢」的证据。
+  // 安装包升级后清单变了，封条随之失配，抽样自然回来。
+  try {
+    const seal = fs.readFileSync(path.join(runtimeDir, '.runtime-version'), 'utf8').trim();
+    const manifestRaw = fs.readFileSync(runtimeManifestFile());
+    if (seal === 'manifest:' + createHash('sha256').update(manifestRaw).digest('hex')) {
+      log('运行时封条与清单一致，跳过完整性抽样');
+      return;
+    }
+  } catch {
+    /* 没有封条或读不到清单：走下面的抽样 */
   }
 
   const manifest = loadManifest(runtimeManifestFile());

@@ -576,12 +576,23 @@ async function main() {
     fail(`校验未通过：仍缺 ${missing.length} 个文件（例如 ${missing[0]}），耗时 ${secs}s`);
   }
 
-  if (opts.versionTag) {
-    try {
-      fs.writeFileSync(markerFile, opts.versionTag, 'utf8');
-    } catch {
-      /* ignore */
+  // 封条：逐文件校验通过之后才写。
+  //   · 调用方给了 version-tag（应用首次解压到用户目录）→ 写它；
+  //   · 安装脚本不传 version-tag → 写旁边 runtime-manifest.json 的 sha256。
+  // 启动自检据此判断「这份运行时就是当初校验通过的那份」，不必每次再抽 300 个文件。
+  // 写不上不影响运行时本身——最多次次启动多抽一次样。
+  try {
+    let seal = opts.versionTag;
+    if (!seal) {
+      const manifestFile = path.join(opts.dest, 'dsh-runtime-manifest.json');
+      if (fs.existsSync(manifestFile)) {
+        const { createHash } = require('crypto');
+        seal = 'manifest:' + createHash('sha256').update(fs.readFileSync(manifestFile)).digest('hex');
+      }
     }
+    if (seal) fs.writeFileSync(markerFile, seal, 'utf8');
+  } catch {
+    /* ignore */
   }
 
   state.phase = 'done';
