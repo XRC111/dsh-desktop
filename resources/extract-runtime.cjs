@@ -126,7 +126,14 @@ function readTarIndex(file) {
     const { execFileSync } = require('child_process');
     let listing;
     try {
-      listing = execFileSync(TAR_EXE, ['-tzf', file], { encoding: 'utf8', windowsHide: true });
+      listing = execFileSync(TAR_EXE, ['-tzf', file], {
+        encoding: 'utf8',
+        windowsHide: true,
+        // 运行时树已涨到 4~5 万个文件，-tzf 清单约 4MB；execFileSync 默认 maxBuffer
+        // 只有 1MB，超过就 ENOBUFS 直接失败 → 安装期静默失败、首次启动回退单线程
+        // tar 硬等 ~100s。这里显式放大到 64MB。
+        maxBuffer: 64 * 1024 * 1024,
+      });
     } catch (e) {
       fail(`无法列出 gzip tar 内容（${TAR_EXE} -tzf）：${e.message || e}`);
     }
