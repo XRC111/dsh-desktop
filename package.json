@@ -34,7 +34,7 @@
   "private": true,
   "main": "out/main/index.js",
   "config": {
-    "dshVersion": "0.3.0-rc.2",
+    "dshVersion": "0.3.0-rc.4",
     "hotMinBaseVersion": "1.1.1"
   },
   "scripts": {
