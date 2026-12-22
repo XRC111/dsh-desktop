@@ -314,6 +314,45 @@ if (missingDeps.length) {
 }
 log('  自检通过：依赖闭包完整');
 
+// ── 4.5) 生产化裁剪：只删「绝对不会被运行时 require」的冗余 ──────────────────
+// 为什么：pnpm install 装的是整个 monorepo（含 devDependencies），hoisted 布局下
+// 仍残留 node_modules/.pnpm 虚拟 store，物化 4133 个符号链接后形成多份重复副本，
+// 实测 nightly 运行时树达 46 万文件 / 9.6GB → tar.gz 2886.8 MB。gzip 后熵极高，
+// NSIS 的 7z 几乎无法二次压缩，app-64.7z 突破 2GB → 32 位 makensis.exe
+// "failed creating mmap"（10-24 改 tar.gz 起 nightly 连续失败；此前未压缩 tar
+// 能被 7z 压到 ~2.0GB 故能通过）。
+// 只做两件安全的事（与 mobile pack-runtime 的 pruneSources 同源）：
+//   1) 删 node_modules/.pnpm：顶层已物化完整，上面的依赖闭包自检已证明生产链齐全；
+//   2) 删 .ts/.cts/.mts/.map 源码与 sourcemap：运行时只 require 编译产物 .js。
+// 不改任何 package.json / 不动上游模块解析规则，裁剪后再跑一次闭包自检兜底。
+{
+  const pnpmStore = path.join(nmDir, '.pnpm');
+  if (fs.existsSync(pnpmStore)) {
+    try {
+      fs.rmSync(pnpmStore, { recursive: true, force: true, maxRetries: 3 });
+      log('  删除 pnpm 虚拟 store node_modules/.pnpm（顶层已物化完整）');
+    } catch (e) {
+      log('  警告：删除 .pnpm 失败（' + (e.message || e) + '），继续裁剪源码文件');
+    }
+  }
+  let pruned = 0, prunedBytes = 0;
+  const pruneSources = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { pruneSources(p); continue; }
+      if (e.isFile() && /\.(ts|cts|mts|map)$/.test(e.name)) {
+        try { prunedBytes += fs.statSync(p).size; fs.unlinkSync(p); pruned++; } catch { /* ignore */ }
+      }
+    }
+  };
+  pruneSources(targetDir);
+  log('  剔除 TS 源码/sourcemap：' + pruned + ' 文件 / ' + (prunedBytes / 1048576).toFixed(0) + ' MB');
+  const after = verifyDependencyClosure(nmDir, ['@deepseek-ai/dsh', '@deepseek-ai/dsh-app-boot'])
+    .filter((d) => !KNOWN_PLATFORM_SPECIFIC.has(d));
+  if (after.length) die('裁剪后依赖闭包不完整：' + after.join(', '));
+  log('  自检通过：裁剪后依赖闭包完整');
+}
+
 const nightlyVersion = pkg.version + '+nightly.' + shortSha;
 fs.writeFileSync(
   path.join(targetDir, 'package.json'),
