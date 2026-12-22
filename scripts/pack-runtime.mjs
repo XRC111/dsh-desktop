@@ -12,6 +12,14 @@
 // 后，文本/JS 文件 gzip 压缩率 3-4 倍，安装包直接砍半到 ~130-150MB。
 // 解压端 bsdtar 自动识别 gzip，多线程并行解压速度影响极小（CPU 解压 vs 磁盘写）。
 // 使用系统自带 tar.exe（Windows 10 1803+ 内置 bsdtar）。
+//
+// ⚠️ nightly 例外（DSH_RUNTIME_PLAIN_TAR=1）：源码编译的 nightly 运行时解压后约 9.6GB，
+// gzip 压完仍有 ~2.9GB；electron-builder 把这个近乎不可压的 tar.gz 原样装进
+// app-64.7z 后超过 2GB，NSIS 3.0.4.1 的 32 位 makensis.exe 对它做 CreateFileMapping
+// 会报 "File: failed creating mmap of ...nsis.7z" 直接 exit 1。
+// 改成未压缩 tar（文件名仍叫 dsh-runtime.tar.gz，以兼容 extraResources / 载荷校验 /
+// 安装期解压器）：gzip 省下的 2GB 交给 7z 压，整包落到 2GB 以下；
+// extract-runtime.cjs 按 gzip 魔数 1f8b 自动识别，纯 tar 走多线程索引解压，完全兼容。
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -44,7 +52,12 @@ if (links.length) {
   process.exit(1);
 }
 
-console.log('[pack-runtime] 正在打包 dsh-runtime.tar.gz（gzip 压缩，约 1-2 分钟）…');
+const plainTar = process.env.DSH_RUNTIME_PLAIN_TAR === '1';
+console.log(
+  plainTar
+    ? '[pack-runtime] 正在打包 dsh-runtime.tar.gz（nightly 未压缩 tar，交给 7z 压缩以避开 NSIS 2GB 限制）…'
+    : '[pack-runtime] 正在打包 dsh-runtime.tar.gz（gzip 压缩，约 1-2 分钟）…',
+);
 
 // 必须使用 Windows 自带的 bsdtar：Git Bash / MSYS 自带的 GNU tar 会把
 // "D:\..." 这类路径中的冒号当成远程主机名（报 "Cannot connect to D: resolve failed"）。
@@ -53,10 +66,14 @@ const tarExe =
     ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
     : 'tar';
 
-const res = spawnSync(tarExe, ['-czf', outFile, '-C', resourcesDir, 'dsh-runtime'], {
-  stdio: 'inherit',
-  shell: false,
-});
+const res = spawnSync(
+  tarExe,
+  [plainTar ? '-cf' : '-czf', outFile, '-C', resourcesDir, 'dsh-runtime'],
+  {
+    stdio: 'inherit',
+    shell: false,
+  },
+);
 
 if (res.status !== 0) {
   console.error(

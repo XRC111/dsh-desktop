@@ -63,6 +63,10 @@ function Warn($m) { Write-Host "  [!!] $m" -ForegroundColor Yellow }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+# nightly 运行时（源码编译）解压后约 9.6GB，gzip 后仍 ~2.9GB，7z 无法再压 →
+# app-64.7z 超 2GB，32 位 makensis.exe mmap 失败。改为未压缩 tar 交给 7z 压。
+# 只影响 nightly 这条链，主线 stable/beta/dev 的 pack-runtime 行为不变。
+$env:DSH_RUNTIME_PLAIN_TAR = '1'
 
 $PkgPath = Join-Path $root 'package.json'
 $CfgPath = Join-Path $root 'resources\update-config.json'
@@ -229,6 +233,7 @@ Info "主线产物：$exe"
 if (-not $SkipW7) { Info "w7  产物：dist\DSH-Desktop-Setup-$W7Version.exe" }
 Info '下载：Actions 页面的本次 run → Artifacts'
 } finally {
+    Remove-Item Env:DSH_RUNTIME_PLAIN_TAR -ErrorAction SilentlyContinue
     if (-not $KeepVersion) {
         try {
             if ($origPkgVer) { Set-JsonField $PkgPath '(?m)^(\s*"version":\s*")([^"]*)(")' $origPkgVer 'package.json version（回滚）' }
