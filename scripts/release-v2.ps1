@@ -71,13 +71,13 @@ param(
     # dsh 版本矩阵（2026-12-26 跟进上游 latest/next/alpha）
     #   stable -> 0.3.0-rc.5    （官方 latest，0.3 线 rc）
     #   beta   -> 0.3.0-rc.5    （官方 next，0.3 线 rc）
-    #   dev    -> 0.4.0-alpha.2 （官方 alpha dist-tag）
+    #   dev    -> 0.4.0-alpha.3 （官方 alpha dist-tag）
     # ⚠️ 跟版必须**显式指定版本号**，不能从 latest/next 自动推导。
     # ⚠️ 升级/回滚差分一律以 MainDshVersion(stable) 为准，
     #    rt-021 等差分源是 stable 的历史基线，不要因为 beta 升了就动它们。
     [string]$MainDshVersion    = '0.3.0-rc.5',     # 主线 stable 内嵌 dsh（resources\dsh-runtime）
     [string]$NextTreeDshVersion = '0.3.0-rc.5',    # build\rt-next 期望版本（beta）
-    [string]$DevDshVersion     = '0.4.0-alpha.2',  # build\rt-alpha 期望版本（dev）
+    [string]$DevDshVersion     = '0.4.0-alpha.3',  # build\rt-alpha 期望版本（dev）
     # 安装包外链（网盘直链）：填了就挂进对应 feed 的 files 块，客户端走外链下载安装包，
     # sha256/size 自动从 dist 同名安装包补齐（下载完照常哈希校验）。留空 = 空骨架
     # （feed 不带安装包，客户端提示手动下载）。直链要求：程序可直接 GET（无验证码/登录校验、
