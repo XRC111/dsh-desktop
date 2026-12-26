@@ -189,8 +189,19 @@ log('组装运行时树 → ' + targetDir);
 fs.rmSync(targetDir, { recursive: true, force: true });
 fs.mkdirSync(targetDir, { recursive: true });
 
-log('  复制 node_modules（约 1GB，稍等）');
-copyTree(path.join(srcDir, 'node_modules'), path.join(targetDir, 'node_modules'));
+// ── 4.1) 生产依赖白名单 ──────────────────────────────────────────────────────
+// pnpm install 装的是整个 monorepo（含 472 个 workspace 项目的 devDependencies），
+// hoisted 布局下全量复制会带进大量构建/测试工具链，实测裁剪后仍有 6.8 万文件 /
+// 2.1GB。这里改为**组装时就按白名单筛**：从入口沿 dependencies 走生产闭包，
+// 再加两类「静态依赖表看不到、但运行时确实会加载」的包：
+//   - peerDependencies 覆盖按名字动态加载的插件（实测静态闭包漏 18 个）；
+//   - optionalDependencies 覆盖当前平台的原生 addon（只收目录已存在的）。
+// 白名单里的包 dereference 成真目录复制（不依赖 .pnpm 虚拟 store），其余一律不进树。
+const srcNmDir = path.join(srcDir, 'node_modules');
+const ENTRY_PACKAGES = ['@deepseek-ai/dsh', '@deepseek-ai/dsh-app-boot'];
+const whitelist = computeProdWhitelist(srcNmDir, ENTRY_PACKAGES);
+log('  生产依赖白名单 ' + whitelist.size + ' 个包（按闭包筛选复制）');
+copyProdPackages(srcNmDir, path.join(targetDir, 'node_modules'), whitelist);
 
 // workspace 包在 pnpm 里是符号链接，脱离源码树会断 → 物化成真目录。
 //
@@ -217,13 +228,17 @@ for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
   // depth=6：原生 addon 可能嵌套较深（native/addons/system/...）
   for (const p of findPackages(baseDir, 0, 6)) {
     const manifest = JSON.parse(fs.readFileSync(path.join(p, 'package.json'), 'utf8'));
-    if (!manifest.name) continue;
+    if (!manifest.name || !whitelist.has(manifest.name)) continue;
     const dest = path.join(targetDir, 'node_modules', ...manifest.name.split('/'));
     // 关键：先清掉可能存在的断链/残骸（existsSync 对断链返回 false，但路径仍占位）
     try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* 无则跳过 */ }
     fs.mkdirSync(dest, { recursive: true });
-    fs.copyFileSync(path.join(p, 'package.json'), path.join(dest, 'package.json'));
-    for (const sub of ['lib', 'dist', 'locale', 'assets', 'skills', 'config', 'reference', 'build', 'prebuilds', 'binding']) {
+    // 包根配置一并物化：cordis.patch.yml / cua.patch.yml / icon.svg / prebuilds.json
+    // 等都是运行时按相对路径读的，漏掉会让 profile bundle 被静默跳过。
+    for (const f of fs.readdirSync(p, { withFileTypes: true })) {
+      if (f.isFile()) fs.copyFileSync(path.join(p, f.name), path.join(dest, f.name));
+    }
+    for (const sub of ['lib', 'dist', 'locale', 'assets', 'skills', 'config', 'reference', 'build', 'prebuilds', 'binding', 'presets', 'templates']) {
       const from = path.join(p, sub);
       if (fs.existsSync(from)) copyTree(from, path.join(dest, sub));
     }
@@ -317,12 +332,12 @@ log('  自检通过：依赖闭包完整');
 // ── 4.5) 生产化裁剪：只删「绝对不会被运行时 require」的冗余 ──────────────────
 // 为什么：pnpm install 装的是整个 monorepo（含 devDependencies），hoisted 布局下
 // 仍残留 node_modules/.pnpm 虚拟 store，物化 4133 个符号链接后形成多份重复副本，
-// 实测 nightly 运行时树达 46 万文件 / 9.6GB → tar.gz 2886.8 MB。gzip 后熵极高，
+// 早期 nightly 运行时树达 46 万文件 / 9.6GB → tar.gz 2886.8 MB。gzip 后熵极高，
 // NSIS 的 7z 几乎无法二次压缩，app-64.7z 突破 2GB → 32 位 makensis.exe
 // "failed creating mmap"（10-24 改 tar.gz 起 nightly 连续失败；此前未压缩 tar
 // 能被 7z 压到 ~2.0GB 故能通过）。
 // 只做两件安全的事（与 mobile pack-runtime 的 pruneSources 同源）：
-//   1) 删 node_modules/.pnpm：顶层已物化完整，上面的依赖闭包自检已证明生产链齐全；
+//   1) 删 node_modules/.pnpm（若仍有残留）：顶层已物化完整，闭包自检已证明生产链齐全；
 //   2) 删 .ts/.cts/.mts/.map 源码与 sourcemap：运行时只 require 编译产物 .js。
 // 不改任何 package.json / 不动上游模块解析规则，裁剪后再跑一次闭包自检兜底。
 {
@@ -401,7 +416,11 @@ function verifyDependencyClosure(nmDir, entries) {
     if (!dir) { missing.add(name); continue; }
     let pj;
     try { pj = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { continue; }
-    for (const dep of Object.keys(pj.dependencies ?? {})) queue.push(dep);
+    for (const pjDir of [dir, ...nestedPackageDirs(dir)]) {
+      let sub;
+      try { sub = JSON.parse(fs.readFileSync(path.join(pjDir, 'package.json'), 'utf8')); } catch { continue; }
+      for (const dep of Object.keys(sub.dependencies ?? {})) queue.push(dep);
+    }
   }
   return [...missing].sort();
 }
@@ -458,4 +477,101 @@ function findPackages(dir, depth = 0, maxDepth = 3) {
  */
 function copyTree(from, to) {
   fs.cpSync(from, to, { recursive: true, force: true, dereference: false, verbatimSymlinks: true });
+}
+
+/**
+ * 计算生产依赖白名单。
+ *
+ * 沿 dependencies / optionalDependencies / peerDependencies 做 BFS（不跟
+ * devDependencies）：
+ *   - dependencies 是静态生产链；
+ *   - optionalDependencies 覆盖按平台安装的原生 addon（只收目录已存在的）；
+ *   - peerDependencies 覆盖 dsh 插件体系按名字动态加载的包 —— 实测静态
+ *     dependencies 闭包会漏 18 个运行时插件（如 dsh-session-data、
+ *     dsh-attachment、dsh-llm-deepseek），它们都是被 peer 引用的。
+ *
+ * 这样白名单完全由 package.json 声明推导，既不硬编码包名，也不会把 monorepo
+ * 里 96 个 dev/testkit/benchmarks 之类的 @deepseek-ai/* workspace 包带进来
+ * （实测源码树 1788 包 → 698 包，2.3GB → 395MB，npm 发布版 648 包中 646 命中）。
+ */
+function computeProdWhitelist(srcNmDir, entries) {
+  const allowed = new Set();
+  const queue = [...entries];
+  while (queue.length) {
+    const name = queue.shift();
+    if (allowed.has(name)) continue;
+    const dir = resolvePackageDirFrom(srcNmDir, name);
+    if (!dir) continue;
+    allowed.add(name);
+    // 包内嵌套 node_modules 也要扫：版本冲突隔离出的子包（如
+    // cacheable-request/node_modules/get-stream@5）有自己的 dependencies
+    // （pump），只扫顶层 package.json 会漏掉这些包，运行时才报 MODULE_NOT_FOUND。
+    for (const pjDir of [dir, ...nestedPackageDirs(dir)]) {
+      let pj;
+      try { pj = JSON.parse(fs.readFileSync(path.join(pjDir, 'package.json'), 'utf8')); } catch { continue; }
+      for (const dep of Object.keys(pj.dependencies ?? {})) queue.push(dep);
+      for (const dep of Object.keys(pj.optionalDependencies ?? {})) {
+        if (resolvePackageDirFrom(srcNmDir, dep)) queue.push(dep);
+      }
+      for (const dep of Object.keys(pj.peerDependencies ?? {})) {
+        if (resolvePackageDirFrom(srcNmDir, dep)) queue.push(dep);
+      }
+    }
+  }
+  return allowed;
+}
+
+/** 列出包内嵌套 node_modules/<pkg> 目录（一层，含 scope） */
+function nestedPackageDirs(dir) {
+  const nested = path.join(dir, 'node_modules');
+  const out = [];
+  if (!fs.existsSync(nested)) return out;
+  for (const e of fs.readdirSync(nested, { withFileTypes: true })) {
+    if (e.name.startsWith('.')) continue;
+    if (e.name.startsWith('@')) {
+      for (const sub of fs.readdirSync(path.join(nested, e.name), { withFileTypes: true })) {
+        out.push(path.join(nested, e.name, sub.name));
+      }
+    } else out.push(path.join(nested, e.name));
+  }
+  return out;
+}
+
+/** 在指定 node_modules 里按 Node 解析规则找包目录 */
+function resolvePackageDirFrom(nmDir, name) {
+  let d = nmDir;
+  for (;;) {
+    const cand = path.join(d, ...name.split('/'));
+    if (fs.existsSync(path.join(cand, 'package.json'))) return cand;
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+/** 只复制白名单内的顶层包，跳过 devDependencies 与 .pnpm 虚拟 store */
+function copyProdPackages(fromNm, toNm, whitelist) {
+  fs.mkdirSync(toNm, { recursive: true });
+  for (const e of fs.readdirSync(fromNm, { withFileTypes: true })) {
+    if (e.name.startsWith('.')) continue;
+    const src = path.join(fromNm, e.name);
+    if (e.name.startsWith('@')) {
+      // scope 目录：逐个子包判断，避免整个 scope 一起复制
+      let copied = 0;
+      for (const sub of fs.readdirSync(src, { withFileTypes: true })) {
+        const full = e.name + '/' + sub.name;
+        if (!whitelist.has(full)) continue;
+        copyProdTree(path.join(src, sub.name), path.join(toNm, e.name, sub.name));
+        copied++;
+      }
+      if (!copied) try { fs.rmSync(path.join(toNm, e.name), { recursive: true, force: true }); } catch {}
+    } else if (e.isDirectory() || e.isSymbolicLink()) {
+      if (whitelist.has(e.name)) copyProdTree(src, path.join(toNm, e.name));
+    }
+  }
+}
+
+/** 白名单包直接 dereference 成真目录，不依赖 .pnpm 虚拟 store */
+function copyProdTree(from, to) {
+  fs.cpSync(from, to, { recursive: true, force: true, dereference: true });
 }
