@@ -445,7 +445,9 @@ jobs:
           name: dsh-desktop-feed-${{ steps.v.outputs.stable }}
           path: |
             dist/update/latest*.json
+            dist/update/dsh-runtime-patch-*.meta.json
             build/hot-shell-*.tar
+            build/dsh-runtime-patch-*.tar.gz.part*
             build/plugins-*.tar.gz
             build/plugins-*.meta.json
           retention-days: 30
